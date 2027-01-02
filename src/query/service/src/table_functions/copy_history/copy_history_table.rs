@@ -217,20 +217,22 @@ impl CopyHistorySource {
         let current_database = ctx.get_current_database();
         let current_catalog = ctx.get_current_catalog();
 
-        // Parse full table name (database.table or just table)
-        let (db_name, tbl_name) = if self.table_name.contains('.') {
-            let parts: Vec<&str> = self.table_name.split('.').collect();
-            if parts.len() != 2 {
-                return Err(ErrorCode::BadArguments("Invalid table name format"));
+        // Parse table identifier: `table`, `database.table`, or `catalog.database.table`.
+        let parts: Vec<&str> = self.table_name.split('.').collect();
+        let (ctl_name, db_name, tbl_name) = match parts.as_slice() {
+            [tbl] if !tbl.is_empty() => (current_catalog, current_database, (*tbl).to_string()),
+            [db, tbl] if !db.is_empty() && !tbl.is_empty() => {
+                (current_catalog, (*db).to_string(), (*tbl).to_string())
             }
-            (parts[0].to_string(), parts[1].to_string())
-        } else {
-            (current_database, self.table_name.clone())
+            [ctl, db, tbl] if !ctl.is_empty() && !db.is_empty() && !tbl.is_empty() => {
+                ((*ctl).to_string(), (*db).to_string(), (*tbl).to_string())
+            }
+            _ => return Err(ErrorCode::BadArguments("Invalid table name format")),
         };
 
-        let table = ctx.get_table(&current_catalog, &db_name, &tbl_name).await?;
+        let table = ctx.get_table(&ctl_name, &db_name, &tbl_name).await?;
         let table_id = table.get_id();
-        let catalog = ctx.get_default_catalog().unwrap();
+        let catalog = ctx.get_catalog(&ctl_name).await?;
         let copied_files = catalog
             .list_table_copied_file_info(&ctx.get_tenant(), &db_name, table_id)
             .await?

@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Atomic Iceberg snapshot commits for distributed and standalone `INSERT INTO`, `INSERT OVERWRITE`,
-//! and `CTAS` via the unified snapshot commit engine (`commit_row_delta` / `commit_replace_all`).
+//! `COPY INTO`, and `CTAS` via the unified snapshot commit engine (`commit_row_delta` /
+//! `commit_replace_all`), reusing FUSE's `TableApi` copied-file tracking in `databend-meta`.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -22,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
@@ -29,12 +31,16 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
+use databend_common_meta_api::TableApi;
+use databend_common_meta_app::schema::TruncateTableReq;
 use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
+use databend_common_meta_app::schema::external_table_id;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::AsyncSink;
 use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_storage::MutationStatus;
+use databend_common_users::UserApiProvider;
 use iceberg::spec::DataFile;
 use iceberg::spec::Operation;
 
@@ -49,9 +55,6 @@ use crate::catalog::staged_ctas::IcebergCtasPlan;
 use crate::catalog::staged_ctas::commit_staged_ctas;
 use crate::catalog::staged_ctas::parse_ctas_plan;
 use crate::meta::cache::evict_table_cache_cluster;
-use crate::meta::copy_history::COPY_HISTORY_LOCATION_SUMMARY_KEY;
-use crate::meta::copy_history::ensure_no_duplicate_copied_files;
-use crate::meta::copy_history::write_copy_history_sidecar;
 use crate::meta::manifest_io::normalize_nanos_partition_struct_type;
 
 const MAX_APPEND_COMMIT_ATTEMPTS: usize = 8;
@@ -62,6 +65,7 @@ const MAX_APPEND_BACKOFF_MS: u64 = 500;
 /// lanes/nodes and commits a single atomic `FastAppend` Iceberg snapshot.
 pub(crate) struct IcebergCommitSink {
     ctx: Arc<dyn TableContext>,
+    table_id: u64,
     catalog_info: Arc<databend_common_meta_app::schema::CatalogInfo>,
     iceberg_table: iceberg::table::Table,
     catalog: Arc<dyn iceberg::Catalog>,
@@ -80,8 +84,16 @@ impl IcebergCommitSink {
         copied_files: Option<UpsertTableCopiedFileReq>,
     ) -> Result<ProcessorPtr> {
         let ctas_plan = parse_ctas_plan(&table.get_table_info().meta.engine_options)?;
+        let table_id = match table.get_id() {
+            0 => external_table_id(
+                &table.get_table_info().catalog_info.name_ident.tenant,
+                table.iceberg_table().metadata().uuid().as_bytes(),
+            ),
+            id => id,
+        };
         Ok(ProcessorPtr::create(AsyncSinker::create(input, Self {
             ctx,
+            table_id,
             catalog_info: table.get_table_info().catalog_info.clone(),
             iceberg_table: table.iceberg_table().clone(),
             catalog: table.catalog().clone(),
@@ -181,7 +193,6 @@ pub(crate) async fn commit_fast_append(
 
 async fn retry_append_on_conflict<L, LFut, C, CFut>(
     bound_table: &iceberg::table::Table,
-    copied_check: Option<(&UpsertTableCopiedFileReq, u64)>,
     mut reload_latest: L,
     mut try_commit: C,
 ) -> Result<(u64, iceberg::table::Table)>
@@ -195,9 +206,6 @@ where
     for attempt in 0..MAX_APPEND_COMMIT_ATTEMPTS {
         let latest_table = reload_latest().await?;
         verify_compatible_write_metadata(bound_table, &latest_table)?;
-        if let Some((req, expire_hours)) = copied_check {
-            ensure_no_duplicate_copied_files(&latest_table, req, expire_hours).await?;
-        }
         match try_commit(latest_table).await {
             Ok(res) => return Ok(res),
             Err(err)
@@ -217,7 +225,6 @@ pub(crate) async fn commit_fast_append_with_retry<L, Fut>(
     bound_table: &iceberg::table::Table,
     committer: &dyn IcebergCommitBackend,
     data_files: Vec<DataFile>,
-    copied_check: Option<(&UpsertTableCopiedFileReq, u64)>,
     extra_summary_props: HashMap<String, String>,
     reload_latest: L,
 ) -> Result<(u64, iceberg::table::Table)>
@@ -225,7 +232,7 @@ where
     L: FnMut() -> Fut,
     Fut: Future<Output = Result<iceberg::table::Table>>,
 {
-    retry_append_on_conflict(bound_table, copied_check, reload_latest, |latest_table| {
+    retry_append_on_conflict(bound_table, reload_latest, |latest_table| {
         commit_fast_append(
             latest_table,
             committer,
@@ -234,6 +241,62 @@ where
         )
     })
     .await
+}
+
+pub(crate) async fn commit_append_with_copied_files<M, L, Fut>(
+    meta: &M,
+    table_id: u64,
+    bound_table: &iceberg::table::Table,
+    committer: &dyn IcebergCommitBackend,
+    data_files: Vec<DataFile>,
+    copied_files: Option<UpsertTableCopiedFileReq>,
+    reload_latest: L,
+) -> Result<(u64, iceberg::table::Table)>
+where
+    M: TableApi,
+    L: FnMut() -> Fut,
+    Fut: Future<Output = Result<iceberg::table::Table>>,
+{
+    let Some(req) = copied_files.filter(|r| !r.file_info.is_empty()) else {
+        return commit_fast_append_with_retry(
+            bound_table,
+            committer,
+            data_files,
+            HashMap::new(),
+            reload_latest,
+        )
+        .await;
+    };
+
+    if req.insert_if_not_exists {
+        let written = meta.upsert_table_copied_file_info(table_id, req).await?;
+        match commit_fast_append_with_retry(
+            bound_table,
+            committer,
+            data_files,
+            HashMap::new(),
+            reload_latest,
+        )
+        .await
+        {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                let _ = meta.rollback_table_copied_file_info(&written).await;
+                Err(err)
+            }
+        }
+    } else {
+        let res = commit_fast_append_with_retry(
+            bound_table,
+            committer,
+            data_files,
+            HashMap::new(),
+            reload_latest,
+        )
+        .await?;
+        meta.upsert_table_copied_file_info(table_id, req).await?;
+        Ok(res)
+    }
 }
 
 #[async_trait]
@@ -267,11 +330,8 @@ impl AsyncSink for IcebergCommitSink {
             return Ok(());
         }
 
-        let expire_hours = self
-            .ctx
-            .get_settings()
-            .get_load_file_metadata_expire_hours()?;
         let data_files_json = std::mem::take(&mut self.data_files_json);
+        let table_id = self.table_id;
         let overwrite = self.overwrite;
         let ctas_plan = self.ctas_plan.take();
         let copied_files = self.copied_files.take();
@@ -285,49 +345,78 @@ impl AsyncSink for IcebergCommitSink {
         // dropped (e.g. on query cancellation), preventing detached post-cancel snapshot commits.
         let insert_rows = GlobalQueryRuntime::run("IcebergCommitSink", async move {
             let data_files = deserialize_data_files(&table, &data_files_json)?;
-            let mut extra_summary_props = HashMap::new();
-            if let Some(req) = &copied_files
-                && (!data_files.is_empty() || !req.file_info.is_empty())
-                && let Some(sidecar_loc) = write_copy_history_sidecar(&table, req).await?
-            {
-                extra_summary_props
-                    .insert(COPY_HISTORY_LOCATION_SUMMARY_KEY.to_string(), sidecar_loc);
-            }
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
             let (rows, _) = if let Some(ctas) = ctas_plan {
-                commit_staged_ctas(
+                let is_replace = matches!(&ctas, IcebergCtasPlan::ReplaceExisting { .. });
+                let res = commit_staged_ctas(
                     &table,
                     catalog,
                     &catalog_info,
                     ctas,
                     data_files,
-                    extra_summary_props,
+                    HashMap::new(),
                 )
-                .await?
+                .await?;
+                if is_replace
+                    && let Some(user_mgr) = GlobalInstance::try_get::<Arc<UserApiProvider>>()
+                {
+                    user_mgr
+                        .get_meta_store_client()
+                        .truncate_table(TruncateTableReq {
+                            table_id,
+                            batch_size: None,
+                        })
+                        .await?;
+                }
+                res
             } else if overwrite {
                 let latest_table =
                     IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name)
                         .await?;
                 verify_compatible_write_metadata(&table, &latest_table)?;
-                commit_replace_all(
+                let res = commit_replace_all(
                     latest_table,
                     &committer,
                     data_files,
                     Operation::Overwrite,
-                    extra_summary_props,
+                    HashMap::new(),
+                )
+                .await?;
+                if let Some(user_mgr) = GlobalInstance::try_get::<Arc<UserApiProvider>>() {
+                    let meta = user_mgr.get_meta_store_client();
+                    meta.truncate_table(TruncateTableReq {
+                        table_id,
+                        batch_size: None,
+                    })
+                    .await?;
+                    if let Some(req) = copied_files.filter(|r| !r.file_info.is_empty()) {
+                        meta.upsert_table_copied_file_info(table_id, req).await?;
+                    }
+                }
+                res
+            } else if copied_files.as_ref().is_some_and(|r| !r.file_info.is_empty()) {
+                let meta = UserApiProvider::instance().get_meta_store_client();
+                commit_append_with_copied_files(
+                    meta.as_ref(),
+                    table_id,
+                    &table,
+                    &committer,
+                    data_files,
+                    copied_files,
+                    || {
+                        let ctl = catalog.clone();
+                        let db = db_name.clone();
+                        let tbl = table_name.clone();
+                        async move { IcebergTable::load_iceberg_table(ctl, &db, &tbl).await }
+                    },
                 )
                 .await?
             } else {
-                // Appends do not depend on the base snapshot as long as schema, default partition
-                // spec, and table UUID remain unchanged; reload and retry on CAS conflicts while
-                // re-validating `COPY INTO (FORCE = FALSE)` deduplication against each reloaded snapshot.
-                let copied_check = copied_files.as_ref().map(|req| (req, expire_hours));
                 commit_fast_append_with_retry(
                     &table,
                     &committer,
                     data_files,
-                    copied_check,
-                    extra_summary_props,
+                    HashMap::new(),
                     || {
                         let ctl = catalog.clone();
                         let db = db_name.clone();
@@ -359,8 +448,28 @@ impl AsyncSink for IcebergCommitSink {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
 
+    use databend_common_meta_app::schema::GetTableCopiedFileReq;
+    use databend_common_meta_app::schema::TableCopiedFileInfo;
+    use databend_meta_client::kvapi::KVApi;
+    use databend_meta_client::kvapi::KVStream;
+    use databend_meta_client::kvapi::ListOptions;
+    use databend_meta_client::types::ConditionResult;
+    use databend_meta_client::types::MetaError;
+    use databend_meta_client::types::SeqV;
+    use databend_meta_client::types::TxnOpResponse;
+    use databend_meta_client::types::TxnReply;
+    use databend_meta_client::types::TxnRequest;
+    use databend_meta_client::types::protobuf::StreamItem;
+    use databend_meta_client::types::protobuf::txn_condition::Target;
+    use databend_meta_client::types::protobuf::txn_op::Request;
+    use futures::StreamExt;
+    use futures::TryStreamExt;
+    use futures::stream::BoxStream;
     use iceberg::TableIdent;
     use iceberg::TableRequirement;
     use iceberg::TableUpdate;
@@ -373,6 +482,7 @@ mod tests {
     use iceberg::spec::SortOrder;
     use iceberg::spec::TableMetadataBuilder;
     use iceberg::spec::Type;
+    use parking_lot::Mutex;
 
     use super::*;
 
@@ -387,6 +497,119 @@ mod tests {
             _updates: Vec<TableUpdate>,
         ) -> Result<iceberg::table::Table> {
             unreachable!("catalog commit RPC must not be called on empty append")
+        }
+    }
+
+    #[derive(Default)]
+    struct TestMetaKv {
+        store: Mutex<BTreeMap<String, SeqV<Vec<u8>>>>,
+        next_seq: AtomicU64,
+    }
+
+    impl TestMetaKv {
+        fn new() -> Self {
+            Self {
+                store: Mutex::new(BTreeMap::new()),
+                next_seq: AtomicU64::new(1),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl KVApi for TestMetaKv {
+        type Error = MetaError;
+
+        async fn get_many_kv(
+            &self,
+            keys: BoxStream<'static, std::result::Result<String, Self::Error>>,
+        ) -> std::result::Result<KVStream<Self::Error>, Self::Error> {
+            let keys: Vec<String> = keys.try_collect().await?;
+            let store = self.store.lock();
+            let items: Vec<std::result::Result<StreamItem, Self::Error>> = keys
+                .into_iter()
+                .map(|k| {
+                    let val = store.get(&k).cloned();
+                    Ok(StreamItem::new(k, val.map(Into::into)))
+                })
+                .collect();
+            Ok(futures::stream::iter(items).boxed())
+        }
+
+        async fn list_kv(
+            &self,
+            opts: ListOptions<'_, str>,
+        ) -> std::result::Result<KVStream<Self::Error>, Self::Error> {
+            let prefix = opts.prefix.to_string();
+            let store = self.store.lock();
+            let items: Vec<std::result::Result<StreamItem, Self::Error>> = store
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, v)| Ok(StreamItem::new(k.clone(), Some(v.clone().into()))))
+                .collect();
+            Ok(futures::stream::iter(items).boxed())
+        }
+
+        async fn transaction(
+            &self,
+            txn: TxnRequest,
+        ) -> std::result::Result<TxnReply, Self::Error> {
+            let mut store = self.store.lock();
+            let matched = txn.condition.iter().all(|cond| {
+                let Some(Target::Seq(expected)) = cond.target.as_ref() else {
+                    return true;
+                };
+                let cur_seq = store.get(&cond.key).map(|v| v.seq).unwrap_or(0);
+                match cond.expected {
+                    x if x == ConditionResult::Eq as i32 => cur_seq == *expected,
+                    x if x == ConditionResult::Gt as i32 => cur_seq > *expected,
+                    x if x == ConditionResult::Ge as i32 => cur_seq >= *expected,
+                    x if x == ConditionResult::Lt as i32 => cur_seq < *expected,
+                    x if x == ConditionResult::Le as i32 => cur_seq <= *expected,
+                    x if x == ConditionResult::Ne as i32 => cur_seq != *expected,
+                    _ => false,
+                }
+            });
+
+            let mut reply = TxnReply::new(if matched { "then" } else { "else" });
+            let ops = if matched { txn.if_then } else { txn.else_then };
+
+            for op in ops {
+                match op.request {
+                    Some(Request::Put(put)) => {
+                        let prev = store.get(&put.key).cloned();
+                        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+                        let current = SeqV::new(seq, put.value);
+                        if put.ttl_ms != Some(0) {
+                            store.insert(put.key.clone(), current.clone());
+                        } else {
+                            store.remove(&put.key);
+                        }
+                        reply.responses.push(TxnOpResponse::put(
+                            put.key,
+                            prev.map(Into::into),
+                            Some(current.into()),
+                        ));
+                    }
+                    Some(Request::Delete(del)) => {
+                        let prev = store.get(&del.key).cloned();
+                        let ok = prev
+                            .as_ref()
+                            .is_some_and(|v| del.match_seq.is_none_or(|m| v.seq == m));
+                        if ok {
+                            store.remove(&del.key);
+                        }
+                        reply
+                            .responses
+                            .push(TxnOpResponse::delete(del.key, ok, prev.map(Into::into)));
+                    }
+                    Some(Request::Get(get)) => {
+                        let val = store.get(&get.key).cloned();
+                        reply.responses.push(TxnOpResponse::get(get.key, val));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(reply)
         }
     }
 
@@ -483,7 +706,6 @@ mod tests {
 
         let (rows, committed) = retry_append_on_conflict(
             &table,
-            None,
             || {
                 reloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let t = table.clone();
@@ -514,7 +736,6 @@ mod tests {
         let non_retry_attempts = std::sync::atomic::AtomicUsize::new(0);
         let err = retry_append_on_conflict(
             &table,
-            None,
             || {
                 let t = table.clone();
                 async move { Ok(t) }
@@ -608,10 +829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_history_only_copy_append_retains_existing_manifests_and_rejects_concurrent_dup() {
-        use std::collections::BTreeMap;
-
-        use databend_common_meta_app::schema::TableCopiedFileInfo;
+    async fn test_table_api_copied_files_reuse_rollback_chunking_and_truncate() {
         use iceberg::spec::DataContentType;
         use iceberg::spec::DataFileBuilder;
         use iceberg::spec::DataFileFormat;
@@ -620,7 +838,6 @@ mod tests {
         use crate::catalog::commit_client::apply_table_updates;
 
         struct InMemoryBackend;
-
         #[async_trait]
         impl IcebergCommitBackend for InMemoryBackend {
             async fn commit_updates(
@@ -633,8 +850,39 @@ mod tests {
             }
         }
 
+        struct FailingBackend;
+        #[async_trait]
+        impl IcebergCommitBackend for FailingBackend {
+            async fn commit_updates(
+                &self,
+                _table: &iceberg::table::Table,
+                _requirements: Vec<TableRequirement>,
+                _updates: Vec<TableUpdate>,
+            ) -> Result<iceberg::table::Table> {
+                Err(ErrorCode::StorageOther("simulated catalog failure"))
+            }
+        }
+
         let base = isolated_table();
+        let table_id = external_table_id("tenant_a", base.metadata().uuid().as_bytes());
+        let meta = TestMetaKv::new();
         let backend = InMemoryBackend;
+
+        // 1. Multi-chunk (> 256 files) failed Iceberg commit rolls back all TableCopiedFileNameIdent
+        // keys so an immediate retry succeeds cleanly.
+        let mut files_600 = BTreeMap::new();
+        for i in 0..600 {
+            files_600.insert(format!("batch/part_{i:04}.parquet"), TableCopiedFileInfo {
+                etag: Some(format!("e{i}")),
+                content_length: 100 + i as u64,
+                last_modified: None,
+            });
+        }
+        let copy_req = UpsertTableCopiedFileReq {
+            file_info: files_600.clone(),
+            ttl: Some(Duration::from_secs(24 * 3600)),
+            insert_if_not_exists: true,
+        };
         let df = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("memory:///wh/db/t/data/f1.parquet".to_string())
@@ -645,57 +893,97 @@ mod tests {
             .file_size_in_bytes(512)
             .build()
             .unwrap();
-        let (rows1, tbl1) = commit_fast_append(base, &backend, vec![df], HashMap::new())
-            .await
-            .unwrap();
-        assert_eq!(rows1, 42);
 
-        // A 0-row history-only `COPY INTO` commit must carry forward existing manifests and rows.
-        let copy_req = UpsertTableCopiedFileReq {
-            file_info: BTreeMap::from([("empty_header.csv".to_string(), TableCopiedFileInfo {
-                etag: Some("e0".to_string()),
-                content_length: 12,
-                last_modified: None,
-            })]),
-            ttl: None,
-            insert_if_not_exists: true,
-        };
-        let sidecar = write_copy_history_sidecar(&tbl1, &copy_req)
-            .await
-            .unwrap()
-            .unwrap();
-        let (rows2, tbl2) = commit_fast_append(
-            tbl1.clone(),
-            &backend,
-            Vec::new(),
-            HashMap::from([(COPY_HISTORY_LOCATION_SUMMARY_KEY.to_string(), sidecar)]),
-        )
-        .await
-        .unwrap();
-        assert_eq!(rows2, 0);
-        let snap2 = tbl2.metadata().current_snapshot().unwrap();
-        assert_eq!(
-            snap2.summary().additional_properties.get("total-records"),
-            Some(&"42".to_string())
-        );
-        let ml = snap2
-            .load_manifest_list(tbl2.file_io(), tbl2.metadata())
-            .await
-            .unwrap();
-        assert_eq!(ml.entries().len(), 1);
-
-        // Concurrent `COPY INTO (FORCE = FALSE)` rebasing onto `tbl2` must reject duplicate file.
-        let dup_err = retry_append_on_conflict(
-            &tbl1,
-            Some((&copy_req, 24)),
+        let fail_err = commit_append_with_copied_files(
+            &meta,
+            table_id,
+            &base,
+            &FailingBackend,
+            vec![df.clone()],
+            Some(copy_req.clone()),
             || {
-                let latest = tbl2.clone();
-                async move { Ok(latest) }
+                let t = base.clone();
+                async move { Ok(t) }
             },
-            |latest| async move { Ok((0, latest)) },
         )
         .await
         .unwrap_err();
-        assert!(dup_err.message().contains("empty_header.csv"));
+        assert!(fail_err.message().contains("simulated catalog failure"));
+        assert!(
+            meta.list_table_copied_file_info(table_id)
+                .await
+                .unwrap()
+                .file_info
+                .is_empty()
+        );
+
+        // 2. Retry succeeds and populates FUSE's shared `TableCopiedFileNameIdent` space.
+        let (rows1, tbl1) = commit_append_with_copied_files(
+            &meta,
+            table_id,
+            &base,
+            &backend,
+            vec![df],
+            Some(copy_req.clone()),
+            || {
+                let t = base.clone();
+                async move { Ok(t) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows1, 42);
+        assert_eq!(
+            meta.list_table_copied_file_info(table_id)
+                .await
+                .unwrap()
+                .file_info
+                .len(),
+            600
+        );
+        let lookup = meta
+            .get_table_copied_file_info(GetTableCopiedFileReq {
+                table_id,
+                files: vec![
+                    "batch/part_0000.parquet".to_string(),
+                    "batch/part_0599.parquet".to_string(),
+                    "batch/unseen.parquet".to_string(),
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(lookup.file_info.len(), 2);
+
+        // 3. Concurrent `FORCE = FALSE` duplicate fails with FUSE's `DUPLICATED_UPSERT_FILES`.
+        let dup_err = commit_append_with_copied_files(
+            &meta,
+            table_id,
+            &tbl1,
+            &backend,
+            Vec::new(),
+            Some(copy_req.clone()),
+            || {
+                let t = tbl1.clone();
+                async move { Ok(t) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup_err.code(), ErrorCode::DUPLICATED_UPSERT_FILES);
+
+        // 4. `TableApi::truncate_table` clears all 600 copied-file records identically to FUSE.
+        meta.truncate_table(TruncateTableReq {
+            table_id,
+            batch_size: None,
+        })
+        .await
+        .unwrap();
+        assert!(
+            meta.list_table_copied_file_info(table_id)
+                .await
+                .unwrap()
+                .file_info
+                .is_empty()
+        );
     }
 }

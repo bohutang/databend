@@ -54,6 +54,7 @@ use super::commit::deserialize_data_files;
 use super::deletion_vector_writer::PreparedDeletionVectors;
 use super::deletion_vector_writer::SupersededDvKey;
 use super::deletion_vector_writer::write_deletion_vector_files;
+use super::occ_rebase::OccCommitKind;
 use super::occ_rebase::run_occ_rebased_commit;
 use super::position_delete::write_position_delete_files;
 use super::rolling_writer::IcebergDataFileMeta;
@@ -299,6 +300,7 @@ pub struct IcebergRowDeltaSink {
     catalog: Arc<dyn iceberg::Catalog>,
     base_snapshot_id: Option<i64>,
     target_files: Arc<Vec<String>>,
+    depends_on_row_absence: bool,
     data_files_json: Vec<String>,
     explicit_deletes: BTreeMap<u32, RoaringTreemap>,
     update_deletes: BTreeMap<u32, RoaringTreemap>,
@@ -312,6 +314,7 @@ impl IcebergRowDeltaSink {
         table: &IcebergTable,
         base_snapshot_id: Option<i64>,
         target_files: Arc<Vec<String>>,
+        depends_on_row_absence: bool,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(Box::new(Self {
             input,
@@ -321,6 +324,7 @@ impl IcebergRowDeltaSink {
             catalog: table.catalog().clone(),
             base_snapshot_id,
             target_files,
+            depends_on_row_absence,
             data_files_json: Vec::new(),
             explicit_deletes: BTreeMap::new(),
             update_deletes: BTreeMap::new(),
@@ -427,6 +431,11 @@ impl Processor for IcebergRowDeltaSink {
         let catalog_info = self.catalog_info.clone();
         let base_snapshot_id = self.base_snapshot_id;
         let target_files = self.target_files.clone();
+        let commit_kind = if self.depends_on_row_absence {
+            OccCommitKind::MergeWithUnmatchedInsert
+        } else {
+            OccCommitKind::MatchedRowMutation
+        };
         let db_name = bound_table.identifier().namespace().to_url_string();
         let table_name = bound_table.identifier().name().to_string();
 
@@ -457,7 +466,7 @@ impl Processor for IcebergRowDeltaSink {
                 &bound_table,
                 base_snapshot_id,
                 &mutated_data_paths,
-                false,
+                commit_kind,
                 || {
                     let ctl = catalog.clone();
                     let db = db_name.clone();

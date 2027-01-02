@@ -28,6 +28,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_catalog::table_function::TableFunction;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_api::TableApi;
 use databend_common_meta_app::KeyWithTenant;
 use databend_common_meta_app::principal::UDTFServer;
 use databend_common_meta_app::schema::CatalogInfo;
@@ -65,6 +66,7 @@ use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
 use databend_common_meta_app::schema::ListSequencesReq;
+use databend_common_meta_app::schema::ListTableCopiedFileReply;
 use databend_common_meta_app::schema::LockInfo;
 use databend_common_meta_app::schema::LockMeta;
 use databend_common_meta_app::schema::MVDefinition;
@@ -91,6 +93,7 @@ use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_storage::StorageSecurityRegistry;
 use databend_common_users::GrantObjectVisibilityChecker;
+use databend_common_users::UserApiProvider;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
 use educe::Educe;
@@ -465,7 +468,7 @@ impl Catalog for IcebergMutableCatalog {
             return Err(ErrorCode::UnknownDatabase(req.name_ident.db_name.clone()));
         }
         let db = IcebergDatabase::create(self.clone(), &req.name_ident.db_name);
-        db.stage_ctas(req).await.map(Some)
+        db.stage_ctas(req).await
     }
 
     #[async_backtrace::framed]
@@ -566,18 +569,33 @@ impl Catalog for IcebergMutableCatalog {
         &self,
         _tenant: &Tenant,
         _db_name: &str,
-        _req: GetTableCopiedFileReq,
+        req: GetTableCopiedFileReq,
     ) -> Result<GetTableCopiedFileReply> {
-        unimplemented!()
+        let meta = UserApiProvider::instance().get_meta_store_client();
+        Ok(meta.get_table_copied_file_info(req).await?)
+    }
+
+    #[async_backtrace::framed]
+    async fn list_table_copied_file_info(
+        &self,
+        _tenant: &Tenant,
+        _db_name: &str,
+        table_id: u64,
+    ) -> Result<ListTableCopiedFileReply> {
+        let meta = UserApiProvider::instance().get_meta_store_client();
+        meta.list_table_copied_file_info(table_id)
+            .await
+            .map_err(|e| ErrorCode::MetaServiceError(e.to_string()))
     }
 
     #[async_backtrace::framed]
     async fn truncate_table(
         &self,
         _table_info: &TableInfo,
-        _req: TruncateTableReq,
+        req: TruncateTableReq,
     ) -> Result<TruncateTableReply> {
-        unimplemented!()
+        let meta = UserApiProvider::instance().get_meta_store_client();
+        Ok(meta.truncate_table(req).await?)
     }
 
     #[async_backtrace::framed]

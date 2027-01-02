@@ -148,6 +148,7 @@ pub struct IcebergRowDeltaCommit {
     pub table_info: TableInfo,
     pub base_snapshot_id: Option<i64>,
     pub target_files: Vec<String>,
+    pub depends_on_row_absence: bool,
 }
 
 #[typetag::serde]
@@ -186,6 +187,7 @@ impl IPhysicalPlan for IcebergRowDeltaCommit {
             table_info: self.table_info.clone(),
             base_snapshot_id: self.base_snapshot_id,
             target_files: self.target_files.clone(),
+            depends_on_row_absence: self.depends_on_row_absence,
         })
     }
 
@@ -201,6 +203,7 @@ impl IPhysicalPlan for IcebergRowDeltaCommit {
         let ctx = builder.ctx.clone();
         let base_snapshot_id = self.base_snapshot_id;
         let target_files = Arc::new(self.target_files.clone());
+        let depends_on_row_absence = self.depends_on_row_absence;
         builder.main_pipeline.add_sink(|input| {
             IcebergRowDeltaSink::try_create(
                 input,
@@ -208,6 +211,7 @@ impl IPhysicalPlan for IcebergRowDeltaCommit {
                 iceberg_table,
                 base_snapshot_id,
                 target_files.clone(),
+                depends_on_row_absence,
             )
         })
     }
@@ -372,11 +376,13 @@ impl PhysicalPlanBuilder {
             .transpose()?
             .unwrap_or_default();
 
+        let depends_on_row_absence = !mutation.unmatched_evaluators.is_empty();
         let mut plan = PhysicalPlan::new(IcebergRowDeltaCommit {
             input: plan,
             table_info,
             base_snapshot_id,
             target_files,
+            depends_on_row_absence,
             meta: PhysicalPlanMeta::new("IcebergRowDeltaCommit"),
         });
         plan.adjust_plan_id(&mut 0);

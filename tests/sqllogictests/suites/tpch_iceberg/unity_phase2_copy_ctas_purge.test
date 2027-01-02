@@ -116,7 +116,7 @@ PROPERTIES (
     'write.parquet.compression-codec' = 'zstd'
 );
 
-# 1st COPY INTO (default FORCE = FALSE) loads the file and records snapshot-linked load history.
+# 1st COPY INTO (default FORCE = FALSE) loads the file and records MetaService KV load history.
 statement ok
 COPY INTO t_copy_evo FROM @stg_ice_phase2/p1/ FILE_FORMAT = (TYPE = PARQUET);
 
@@ -125,6 +125,11 @@ SELECT id, name FROM t_copy_evo ORDER BY id;
 ----
 1 a
 2 b
+
+query I
+SELECT count(*) FROM copy_history('t_copy_evo') WHERE content_length > 0;
+----
+1
 
 # 2nd COPY INTO (default FORCE = FALSE) skips already-loaded files idempotently.
 statement ok
@@ -135,12 +140,17 @@ SELECT count(*) FROM t_copy_evo;
 ----
 2
 
-# TRUNCATE TABLE commits a replace-all boundary so subsequent COPY INTO reloads cleanly.
+# TRUNCATE TABLE advances the MetaService KV copy-history epoch so subsequent COPY INTO reloads cleanly.
 statement ok
 TRUNCATE TABLE t_copy_evo;
 
 query I
 SELECT count(*) FROM t_copy_evo;
+----
+0
+
+query I
+SELECT count(*) FROM copy_history('t_copy_evo');
 ----
 0
 
@@ -162,15 +172,27 @@ SELECT id, name, bonus, tier FROM t_copy_evo ORDER BY id;
 3 c 300 NULL
 4 d 400 vip
 
-# SET PROPERTIES / UNSET PROPERTIES with single-quoted Iceberg property keys + OPTIMIZE PURGE.
+query I
+SELECT count(*) FROM copy_history('ctl_phase2_suite.db_phase2_suite.t_copy_evo') WHERE content_length > 0;
+----
+3
+
+# SET PROPERTIES / UNSET PROPERTIES with single-quoted Iceberg property keys + gc.enabled guard + OPTIMIZE PURGE.
 statement ok
 ALTER TABLE t_copy_evo SET PROPERTIES (
+    'gc.enabled' = 'false',
     'history.expire.max-snapshot-age-ms' = '0',
     'history.expire.min-snapshots-to-keep' = '1'
 );
 
+statement error gc.enabled
+OPTIMIZE TABLE ctl_phase2_suite.db_phase2_suite.t_copy_evo PURGE;
+
+statement error gc.enabled
+VACUUM TABLE ctl_phase2_suite.db_phase2_suite.t_copy_evo;
+
 statement ok
-ALTER TABLE t_copy_evo UNSET PROPERTIES ('write.parquet.compression-codec');
+ALTER TABLE t_copy_evo UNSET PROPERTIES ('gc.enabled', 'write.parquet.compression-codec');
 
 statement ok
 OPTIMIZE TABLE ctl_phase2_suite.db_phase2_suite.t_copy_evo PURGE;
@@ -179,6 +201,15 @@ query I
 SELECT count(*) FROM iceberg_snapshot('db_phase2_suite', 't_copy_evo');
 ----
 1
+
+# MetaService KV copy history survives Iceberg snapshot expiration (PURGE) within load_file_metadata_expire_hours.
+query I
+SELECT count(*) FROM copy_history('t_copy_evo');
+----
+3
+
+statement ok
+COPY INTO t_copy_evo FROM @stg_ice_phase2/p1/ FILE_FORMAT = (TYPE = PARQUET);
 
 query ITIT
 SELECT id, name, bonus, tier FROM t_copy_evo ORDER BY id;

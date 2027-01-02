@@ -36,6 +36,8 @@ use databend_meta_client::kvapi;
 use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::MetaId;
 use maplit::hashmap;
+use sha2::Digest;
+use sha2::Sha256;
 
 use super::CatalogInfo;
 use super::CreateOption;
@@ -1283,6 +1285,31 @@ pub struct TruncateTableReq {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TruncateTableReply {}
+
+/// Top bit reserved for deterministic runtime `table_id`s of external catalog tables (e.g. Iceberg),
+/// disjoint from internal `databend-meta` IDs (`< 1 << 62`), system tables, table functions, and temp tables.
+pub const EXT_TBL_ID_BIT: u64 = 1 << 63;
+
+pub fn is_external_table_id(id: u64) -> bool {
+    id & EXT_TBL_ID_BIT != 0
+}
+
+/// Derives a deterministic 64-bit `table_id` (`>= 1 << 63`) from `(tenant, table_uuid)` so external
+/// engines reuse the same `TableCopiedFileNameIdent` MetaService mechanism as `FuseTable`.
+pub fn external_table_id(tenant: &str, table_uuid: &[u8]) -> u64 {
+    let normalized_tenant = {
+        let t = tenant.trim();
+        if t.is_empty() { "default" } else { t }
+    };
+    let mut hasher = Sha256::new();
+    hasher.update((normalized_tenant.len() as u64).to_be_bytes());
+    hasher.update(normalized_tenant.as_bytes());
+    hasher.update(table_uuid);
+    let digest = hasher.finalize();
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&digest[..8]);
+    EXT_TBL_ID_BIT | u64::from_be_bytes(raw)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmptyProto {}

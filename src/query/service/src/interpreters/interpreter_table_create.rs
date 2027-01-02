@@ -36,7 +36,6 @@ use databend_common_meta_app::schema::CreateTableCloneMeta;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
-use databend_common_meta_app::schema::DropTableByIdReq;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableIndex;
@@ -292,9 +291,7 @@ impl CreateTableInterpreter {
         let dictionary_indexes = self.take_dictionary_indexes(&mut req.table_meta).await?;
 
         if external_catalog && let Some(staged) = catalog.stage_external_ctas(req.clone()).await? {
-            return self
-                .execute_staged_external_ctas(catalog, staged, select_plan)
-                .await;
+            return self.execute_staged_external_ctas(staged, select_plan).await;
         }
 
         // create a dropped table first.
@@ -539,19 +536,15 @@ impl CreateTableInterpreter {
 
     async fn execute_staged_external_ctas(
         &self,
-        catalog: Arc<dyn Catalog>,
         staged: StagedExternalCtas,
         select_plan: Box<Plan>,
     ) -> Result<PipelineBuildResult> {
-        let (staged_table_info, rollback_drop_on_error) = match staged {
+        let staged_table_info = match staged {
             StagedExternalCtas::AlreadyExistsSkip => {
                 self.ctx.attach_query_lineage(None);
                 return Ok(PipelineBuildResult::create());
             }
-            StagedExternalCtas::Staged {
-                table_info,
-                rollback_drop_on_error,
-            } => (*table_info, rollback_drop_on_error),
+            StagedExternalCtas::Staged(table_info) => *table_info,
         };
 
         self.ctx.update_query_lineage_target_id(
@@ -562,7 +555,6 @@ impl CreateTableInterpreter {
         );
 
         let target_schema = staged_table_info.schema();
-        let target_engine = staged_table_info.engine().to_string();
         let insert_plan = Insert {
             catalog: self.plan.catalog.clone(),
             database: self.plan.database.clone(),
@@ -579,39 +571,7 @@ impl CreateTableInterpreter {
             },
         };
 
-        let drop_req = DropTableByIdReq {
-            if_exists: true,
-            tenant: self.ctx.get_tenant(),
-            tb_id: 0,
-            table_name: self.plan.table.clone(),
-            db_id: 0,
-            db_name: self.plan.database.clone(),
-            engine: target_engine,
-            temp_prefix: String::new(),
-        };
-
-        let mut pipeline = match self.run_ctas_insert_pipeline(insert_plan, None).await {
-            Ok(p) => p,
-            Err(e) => {
-                if rollback_drop_on_error {
-                    let _ = catalog.drop_table_by_id(drop_req).await;
-                }
-                return Err(e);
-            }
-        };
-
-        if rollback_drop_on_error {
-            pipeline
-                .main_pipeline
-                .set_on_finished(always_callback(move |info: &ExecutionInfo| {
-                    if info.res.is_err() {
-                        let _ = GlobalIORuntime::instance()
-                            .block_on(catalog.drop_table_by_id(drop_req));
-                    }
-                    Ok(())
-                }));
-        }
-
+        let mut pipeline = self.run_ctas_insert_pipeline(insert_plan, None).await?;
         let qualified_table_name = format!("{}.{}", self.plan.database, self.plan.table);
         pipeline
             .main_pipeline

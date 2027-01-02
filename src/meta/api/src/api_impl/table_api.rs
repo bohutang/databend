@@ -108,9 +108,11 @@ use databend_common_meta_app::schema::UndropTableReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpdateTableMetaReply;
+use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
+use databend_common_meta_app::schema::is_external_table_id;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::schema::parse_clone_group_id;
@@ -2336,21 +2338,20 @@ where
         debug!(req :? =(&req); "SchemaApi: {}", func_name!());
 
         let table_id = req.table_id;
-        let tbid = TableId { table_id };
-
-        let seq_meta = self.get_pb(&tbid).await?;
-
-        let Some(seq_meta) = seq_meta else {
-            return Err(KVAppError::AppError(AppError::UnknownTableId(
-                UnknownTableId::new(table_id, ""),
-            )));
-        };
-
-        debug!(
-            ident :% =(&tbid),
-            table_meta :? =(&seq_meta);
-            "get_table_copied_file_info"
-        );
+        if !is_external_table_id(table_id) {
+            let tbid = TableId { table_id };
+            let seq_meta = self.get_pb(&tbid).await?;
+            let Some(seq_meta) = seq_meta else {
+                return Err(KVAppError::AppError(AppError::UnknownTableId(
+                    UnknownTableId::new(table_id, ""),
+                )));
+            };
+            debug!(
+                ident :% =(&tbid),
+                table_meta :? =(&seq_meta);
+                "get_table_copied_file_info"
+            );
+        }
 
         let mut file_infos = BTreeMap::new();
 
@@ -2401,6 +2402,68 @@ where
         }
 
         Ok(ListTableCopiedFileReply { file_info })
+    }
+
+    /// Upserts `TableCopiedFileNameIdent` entries in `DEFAULT_MGET_SIZE` chunks using the same
+    /// key space, TTL, and `DuplicatedUpsertFiles` CAS semantics as `update_multi_table_meta`.
+    /// Returns the written `(key, seq)` pairs so external-catalog callers can roll them back if a
+    /// subsequent external snapshot commit fails.
+    async fn upsert_table_copied_file_info(
+        &self,
+        table_id: u64,
+        req: UpsertTableCopiedFileReq,
+    ) -> Result<Vec<(String, Option<u64>)>, KVAppError> {
+        if req.file_info.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entries: Vec<(String, _)> = req.file_info.into_iter().collect();
+        let mut written = Vec::with_capacity(entries.len());
+
+        for chunk in entries.chunks(DEFAULT_MGET_SIZE) {
+            let mut txn = TxnRequest::default();
+            for (file_name, file_info) in chunk {
+                let key = TableCopiedFileNameIdent {
+                    table_id,
+                    file: file_name.clone(),
+                };
+                if req.insert_if_not_exists {
+                    txn.condition.push(txn_cond_eq_seq(&key, 0));
+                }
+                txn.if_then
+                    .push(txn_put_pb_with_ttl(&key, file_info, req.ttl));
+            }
+            let (succ, responses) = send_txn(self, txn).await?;
+            if !succ {
+                let _ = self.rollback_table_copied_file_info(&written).await;
+                return Err(KVAppError::AppError(AppError::from(
+                    DuplicatedUpsertFiles::new(vec![table_id], "upsert_table_copied_file_info"),
+                )));
+            }
+            for resp in responses {
+                if let Some(Response::Put(put)) = resp.response {
+                    let seq = put.current.as_ref().map(|v| v.seq);
+                    written.push((put.key, seq));
+                }
+            }
+        }
+        Ok(written)
+    }
+
+    async fn rollback_table_copied_file_info(
+        &self,
+        written: &[(String, Option<u64>)],
+    ) -> Result<(), MetaError> {
+        for chunk in written.chunks(DEFAULT_MGET_SIZE) {
+            let txn = TxnRequest::new(
+                vec![],
+                chunk
+                    .iter()
+                    .map(|(key, seq)| TxnOp::delete_exact(key.clone(), *seq))
+                    .collect(),
+            );
+            let _ = send_txn(self, txn).await?;
+        }
+        Ok(())
     }
 
     #[logcall::logcall]

@@ -339,7 +339,7 @@ impl ColumnsScanShared {
         // 3. Chunked external-catalog table-name path (`Iceberg`, `Paimon`): pre-filter by
         // `NameFilter` and load `TABLE_CHUNK_SIZE` chunks via `mget_tables` so `LIMIT` and `LIKE`
         // queries over 100K–1M external tables never download every `metadata.json` upfront.
-        if db_task.catalog.is_external() {
+        if db_task.catalog.is_external() && !db_task.db.engine().eq_ignore_ascii_case("SYSTEM") {
             let names = match db_task
                 .catalog
                 .list_tables_names(&self.tenant, &db_task.db_name)

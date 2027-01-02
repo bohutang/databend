@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::StorageDescription;
@@ -43,13 +44,17 @@ use databend_common_expression::ICEBERG_ROW_ID_COLUMN_ID;
 use databend_common_expression::LAST_UPDATED_SEQ_NUM_COLUMN_ID;
 use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::TableSchema;
+use databend_common_meta_api::TableApi;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
+use databend_common_meta_app::schema::TruncateTableReq;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
 use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
+use databend_common_meta_app::schema::external_table_id;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::table::ChangeType;
@@ -63,7 +68,6 @@ use crate::catalog::credential::with_refreshing_credentials;
 use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::cache::load_snapshot_statistics;
 use crate::meta::cache::seed_snapshot_statistics;
-use crate::meta::copy_history::lookup_copied_files_for_table;
 use crate::meta::schema::get_table_schema;
 use crate::meta::statistics::IcebergStatistics;
 use crate::meta::wire::ICEBERG_SNAPSHOT_ID_OPT;
@@ -205,8 +209,10 @@ impl IcebergTable {
             }
         }
 
+        let table_id =
+            external_table_id(&catalog_info.name_ident.tenant, table.metadata().uuid().as_bytes());
         let info = TableInfo {
-            ident: TableIdent::new(0, 0),
+            ident: TableIdent::new(table_id, 0),
             desc: format!("{database_name}.{table_name}"),
             name: table_name.to_string(),
             meta: TableMeta {
@@ -458,22 +464,6 @@ impl Table for IcebergTable {
     }
 
     #[async_backtrace::framed]
-    async fn get_copied_files(
-        &self,
-        files: &[String],
-        expire_hours: u64,
-    ) -> Result<Option<BTreeMap<String, databend_common_meta_app::schema::TableCopiedFileInfo>>>
-    {
-        let table = self.table.clone();
-        let files = files.to_vec();
-        let found = GlobalQueryRuntime::run("IcebergTable::get_copied_files", async move {
-            lookup_copied_files_for_table(&table, &files, expire_hours).await
-        })
-        .await?;
-        Ok(Some(found))
-    }
-
-    #[async_backtrace::framed]
     async fn truncate(&self, _ctx: Arc<dyn TableContext>, _pipeline: &mut Pipeline) -> Result<()> {
         if self.snapshot_id.is_some() {
             return Err(ErrorCode::TableEngineNotSupported(
@@ -484,6 +474,7 @@ impl Table for IcebergTable {
         let table = self.table.clone();
         let catalog = self.catalog.clone();
         let catalog_info = self.info.catalog_info.clone();
+        let table_id = self.get_id();
         let db_name = table.identifier().namespace().to_url_string();
         let table_name = table.identifier().name().to_string();
 
@@ -499,6 +490,17 @@ impl Table for IcebergTable {
                 std::collections::HashMap::new(),
             )
             .await?;
+            if table_id != 0
+                && let Some(user_mgr) = GlobalInstance::try_get::<Arc<UserApiProvider>>()
+            {
+                user_mgr
+                    .get_meta_store_client()
+                    .truncate_table(TruncateTableReq {
+                        table_id,
+                        batch_size: None,
+                    })
+                    .await?;
+            }
             evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok(())
         })

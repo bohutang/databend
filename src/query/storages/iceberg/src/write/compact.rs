@@ -76,6 +76,7 @@ use iceberg::spec::Struct;
 
 use super::commit::deserialize_data_files;
 use super::deletion_vector_writer::SupersededDvKey;
+use super::occ_rebase::OccCommitKind;
 use super::occ_rebase::run_occ_rebased_commit;
 use super::rolling_writer::IcebergDataFileMeta;
 use super::rolling_writer::IcebergDataFileWriter;
@@ -813,7 +814,7 @@ impl AsyncSink for IcebergCompactionCommitSink {
                 &bound_table,
                 Some(base_snapshot_id),
                 &replaced_data_files,
-                true,
+                OccCommitKind::Compaction,
                 || {
                     let ctl = catalog.clone();
                     let db = db_name.clone();

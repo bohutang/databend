@@ -303,6 +303,31 @@ pub(crate) fn parse_ctas_plan(
         .transpose()
 }
 
+fn is_table_not_found_err(err: &iceberg::Error) -> bool {
+    if err.kind() == iceberg::ErrorKind::TableNotFound {
+        return true;
+    }
+    let detail = format!("{err:?}");
+    detail.contains("TableNotFound")
+        || detail.contains("NoSuchTable")
+        || detail.contains("EntityNotFound")
+        || detail.contains("does not exist")
+        || detail.contains("not found")
+}
+
+async fn try_load_existing_table(
+    catalog: &dyn iceberg::Catalog,
+    ident: &TableIdent,
+) -> Result<Option<iceberg::table::Table>> {
+    match catalog.load_table(ident).await {
+        Ok(tbl) => Ok(Some(tbl)),
+        Err(err) if is_table_not_found_err(&err) => Ok(None),
+        Err(err) => Err(ErrorCode::Internal(format!(
+            "Failed to probe Iceberg table '{ident}' before CTAS: {err:?}"
+        ))),
+    }
+}
+
 /// Stages an Iceberg `CREATE [OR REPLACE] TABLE ... AS SELECT` target without destructively
 /// mutating or dropping an existing table before `SELECT` finishes.
 pub(crate) async fn stage_iceberg_ctas(
@@ -311,14 +336,21 @@ pub(crate) async fn stage_iceberg_ctas(
     ns_ident: &NamespaceIdent,
     db_name: &str,
     req: CreateTableReq,
-) -> Result<StagedExternalCtas> {
+) -> Result<Option<StagedExternalCtas>> {
+    if matches!(
+        &catalog_info.meta.catalog_option,
+        CatalogOption::Iceberg(IcebergCatalogOption::Hms(_))
+    ) {
+        return Ok(None);
+    }
+
     let table_name_str = req.table_name().to_string();
     let table_ident = TableIdent::new(ns_ident.clone(), table_name_str.clone());
-    let existing = catalog.load_table(&table_ident).await.ok();
+    let existing = try_load_existing_table(catalog.as_ref(), &table_ident).await?;
 
     match (&req.create_option, &existing) {
         (CreateOption::CreateIfNotExists, Some(_)) => {
-            return Ok(StagedExternalCtas::AlreadyExistsSkip);
+            return Ok(Some(StagedExternalCtas::AlreadyExistsSkip));
         }
         (CreateOption::Create, Some(_)) => {
             return Err(ErrorCode::TableAlreadyExists(format!(
@@ -442,10 +474,9 @@ pub(crate) async fn stage_iceberg_ctas(
             base_snapshot_id: existing_meta.current_snapshot_id(),
             previous_property_keys,
         })?;
-        return Ok(StagedExternalCtas::Staged {
-            table_info: Box::new(staged_ice_table.get_table_info().clone()),
-            rollback_drop_on_error: false,
-        });
+        return Ok(Some(StagedExternalCtas::Staged(Box::new(
+            staged_ice_table.get_table_info().clone(),
+        ))));
     }
 
     // Case B: Brand-new table creation (`Create`, `CreateIfNotExists`, or `CreateOrReplace` when absent).
@@ -464,13 +495,17 @@ pub(crate) async fn stage_iceberg_ctas(
             let refreshed = with_refreshing_credentials(catalog.clone(), checked)?;
 
             // Verify whether the REST server honored `stage-create: true`, published our exact
-            // table UUID immediately, or raced with a concurrent table creation.
-            let loaded_after = catalog.load_table(&table_ident).await.ok();
+            // table UUID immediately, or raced with a concurrent table creation. Never attach an
+            // unguarded name-based DROP rollback on failure, which could destroy a concurrent
+            // writer's table or committed rows.
+            let loaded_after = try_load_existing_table(catalog.as_ref(), &table_ident).await?;
             let presence =
                 classify_staged_rest_presence(refreshed.metadata().uuid(), loaded_after.as_ref());
             if presence == StagedRestPresence::ConcurrentForeignTable {
                 return match req.create_option {
-                    CreateOption::CreateIfNotExists => Ok(StagedExternalCtas::AlreadyExistsSkip),
+                    CreateOption::CreateIfNotExists => {
+                        Ok(Some(StagedExternalCtas::AlreadyExistsSkip))
+                    }
                     _ => Err(ErrorCode::TableAlreadyExists(format!(
                         "Table '{db_name}.{table_name_str}' was created concurrently"
                     ))),
@@ -486,10 +521,9 @@ pub(crate) async fn stage_iceberg_ctas(
             if presence == StagedRestPresence::DeferredAssertCreate {
                 attach_ctas_plan(&mut staged_ice_table, &IcebergCtasPlan::RestAssertCreate)?;
             }
-            Ok(StagedExternalCtas::Staged {
-                table_info: Box::new(staged_ice_table.get_table_info().clone()),
-                rollback_drop_on_error: presence == StagedRestPresence::CreatedImmediatelyByUs,
-            })
+            Ok(Some(StagedExternalCtas::Staged(Box::new(
+                staged_ice_table.get_table_info().clone(),
+            ))))
         }
         CatalogOption::Iceberg(IcebergCatalogOption::Glue(glue)) => {
             let (staged_raw, _) = prepare_glue_table_creation(
@@ -511,49 +545,14 @@ pub(crate) async fn stage_iceberg_ctas(
                 refreshed,
             )?;
             attach_ctas_plan(&mut staged_ice_table, &IcebergCtasPlan::GlueDeferredCreate)?;
-            Ok(StagedExternalCtas::Staged {
-                table_info: Box::new(staged_ice_table.get_table_info().clone()),
-                rollback_drop_on_error: false,
-            })
+            Ok(Some(StagedExternalCtas::Staged(Box::new(
+                staged_ice_table.get_table_info().clone(),
+            ))))
         }
         _ => {
-            // S3Tables / HMS: create empty table and drop automatically on SELECT failure.
-            let created = catalog
-                .create_table(ns_ident, creation)
-                .await
-                .map_err(|e| {
-                    ErrorCode::Internal(format!(
-                        "Iceberg create table {db_name}.{table_name_str} failed: {e:?}"
-                    ))
-                })?;
-            let refreshed = with_refreshing_credentials(catalog.clone(), created)?;
-            let committed = if refreshed.metadata().format_version() < requested_format_version {
-                let committer = CatalogInfoCommitBackend(catalog_info.clone());
-                committer
-                    .commit_updates(
-                        &refreshed,
-                        vec![TableRequirement::UuidMatch {
-                            uuid: refreshed.metadata().uuid(),
-                        }],
-                        vec![TableUpdate::UpgradeFormatVersion {
-                            format_version: requested_format_version,
-                        }],
-                    )
-                    .await?
-            } else {
-                refreshed
-            };
-            let staged_ice_table = IcebergTable::from_iceberg_table(
-                catalog,
-                catalog_info,
-                db_name,
-                &table_name_str,
-                committed,
-            )?;
-            Ok(StagedExternalCtas::Staged {
-                table_info: Box::new(staged_ice_table.get_table_info().clone()),
-                rollback_drop_on_error: true,
-            })
+            // Catalogs without deferred table creation (e.g. S3Tables on brand-new tables) use the
+            // standard external-catalog `create_table` path without destructive post-failure drops.
+            Ok(None)
         }
     }
 }

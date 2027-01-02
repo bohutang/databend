@@ -60,13 +60,23 @@ const MAX_OCC_BACKOFF_MS: u64 = 500;
 const MAX_REBASE_CHAIN_DEPTH: usize = 4096;
 const MANIFEST_REBASE_CONCURRENCY: usize = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OccCommitKind {
+    /// `OPTIMIZE TABLE ... COMPACT` (`Operation::Replace`).
+    Compaction,
+    /// `DELETE`, `UPDATE`, or `MERGE` without `WHEN NOT MATCHED` (mutates only pre-existing rows).
+    MatchedRowMutation,
+    /// `MERGE` with `WHEN NOT MATCHED THEN INSERT` (depends on target-row absence across the table).
+    MergeWithUnmatchedInsert,
+}
+
 /// Validates whether an in-flight `RowDelta` or `Compaction` planned against `base_snapshot_id`
 /// and touching `target_data_paths` can be safely rebased onto `latest_table`'s current snapshot.
 pub(crate) async fn validate_occ_snapshot_chain_rebase(
     latest_table: &iceberg::table::Table,
     base_snapshot_id: Option<i64>,
     target_data_paths: &HashSet<String>,
-    is_compaction: bool,
+    commit_kind: OccCommitKind,
 ) -> Result<()> {
     let metadata = latest_table.metadata();
     let latest_snap_id = metadata.current_snapshot_id();
@@ -137,31 +147,50 @@ pub(crate) async fn validate_occ_snapshot_chain_rebase(
         }
     }
 
-    // Fast O(1) zero-IO path: pure `Operation::Append` commits (`COPY INTO` / `INSERT INTO`) only
-    // add brand-new data files and never delete existing data files or attach delete vectors.
-    let all_appends = intermediate_snapshots
-        .iter()
-        .all(|s| s.summary().operation == Operation::Append);
-    if all_appends {
-        return Ok(());
-    }
-
-    if target_data_paths.is_empty() {
-        // Pure-insert branch of `MERGE` (no target rows matched for delete/update): commutes with
-        // concurrent `Append` and `Replace` (compaction does not change logical table contents).
-        let all_append_or_replace = intermediate_snapshots.iter().all(|s| {
-            matches!(
-                s.summary().operation,
-                Operation::Append | Operation::Replace
-            )
-        });
-        if !is_compaction && all_append_or_replace {
+    // `MERGE` with `WHEN NOT MATCHED THEN INSERT` depends on target-row absence across the table;
+    // concurrent `Append`, `Overwrite`, or `Delete` commits may have inserted or modified matching
+    // keys, so only pure `Operation::Replace` (compaction) commits may be rebased across.
+    if commit_kind == OccCommitKind::MergeWithUnmatchedInsert {
+        if let Some(conflicting) = intermediate_snapshots
+            .iter()
+            .find(|s| s.summary().operation != Operation::Replace)
+        {
+            return Err(ErrorCode::Internal(format!(
+                "Iceberg concurrent write conflict on '{}': MERGE with WHEN NOT MATCHED cannot rebase across concurrent {:?} at snapshot {}",
+                latest_table.identifier(),
+                conflicting.summary().operation,
+                conflicting.snapshot_id()
+            )));
+        }
+        if target_data_paths.is_empty() {
             return Ok(());
         }
-        return Err(ErrorCode::Internal(format!(
-            "Iceberg table '{}' experienced concurrent non-append mutation between snapshots {base_snapshot_id:?} and {latest_snap_id:?}",
-            latest_table.identifier()
-        )));
+    } else {
+        // Fast O(1) zero-IO path for `Compaction` and `MatchedRowMutation`: pure `Operation::Append`
+        // commits (`COPY INTO` / `INSERT INTO`) only add brand-new data files and never delete
+        // existing data files or attach delete vectors.
+        let all_appends = intermediate_snapshots
+            .iter()
+            .all(|s| s.summary().operation == Operation::Append);
+        if all_appends {
+            return Ok(());
+        }
+
+        if target_data_paths.is_empty() {
+            let all_append_or_replace = intermediate_snapshots.iter().all(|s| {
+                matches!(
+                    s.summary().operation,
+                    Operation::Append | Operation::Replace
+                )
+            });
+            if commit_kind == OccCommitKind::MatchedRowMutation && all_append_or_replace {
+                return Ok(());
+            }
+            return Err(ErrorCode::Internal(format!(
+                "Iceberg table '{}' experienced concurrent non-append mutation between snapshots {base_snapshot_id:?} and {latest_snap_id:?}",
+                latest_table.identifier()
+            )));
+        }
     }
 
     // Non-Append intermediate snapshot(s) with non-empty `target_data_paths`:
@@ -276,7 +305,7 @@ pub(crate) async fn run_occ_rebased_commit<L, LFut, C, CFut>(
     bound_table: &iceberg::table::Table,
     base_snapshot_id: Option<i64>,
     target_data_paths: &HashSet<String>,
-    is_compaction: bool,
+    commit_kind: OccCommitKind,
     mut reload_latest: L,
     mut try_commit_on_latest: C,
 ) -> Result<iceberg::table::Table>
@@ -294,7 +323,7 @@ where
             &latest_table,
             base_snapshot_id,
             target_data_paths,
-            is_compaction,
+            commit_kind,
         )
         .await?;
 
@@ -391,30 +420,75 @@ mod tests {
             (102, Some(101), Operation::Append, false),
             (103, Some(102), Operation::Append, false),
         ]);
-        validate_occ_snapshot_chain_rebase(&appended, Some(100), &targets, false)
-            .await
-            .expect("concurrent FastAppends must rebase in O(1)");
-        validate_occ_snapshot_chain_rebase(&appended, Some(100), &targets, true)
-            .await
-            .expect("compaction must also rebase across concurrent FastAppends");
+        validate_occ_snapshot_chain_rebase(
+            &appended,
+            Some(100),
+            &targets,
+            OccCommitKind::MatchedRowMutation,
+        )
+        .await
+        .expect("concurrent FastAppends must rebase in O(1)");
+        validate_occ_snapshot_chain_rebase(
+            &appended,
+            Some(100),
+            &targets,
+            OccCommitKind::Compaction,
+        )
+        .await
+        .expect("compaction must also rebase across concurrent FastAppends");
+
+        // Concurrent `MERGE` with `WHEN NOT MATCHED` must reject rebasing across a concurrent
+        // `Append` (preventing duplicate insertion of a missing key), while still commuting with
+        // pure `Operation::Replace` compaction when `targets` is empty.
+        let merge_err = validate_occ_snapshot_chain_rebase(
+            &appended,
+            Some(100),
+            &HashSet::new(),
+            OccCommitKind::MergeWithUnmatchedInsert,
+        )
+        .await
+        .unwrap_err();
+        assert!(merge_err.message().contains("MERGE with WHEN NOT MATCHED"));
+        let compacted_only = table_with_chain(&[
+            (100, None, Operation::Append, false),
+            (101, Some(100), Operation::Replace, false),
+        ]);
+        validate_occ_snapshot_chain_rebase(
+            &compacted_only,
+            Some(100),
+            &HashSet::new(),
+            OccCommitKind::MergeWithUnmatchedInsert,
+        )
+        .await
+        .expect("MERGE pure insert commutes with pure compaction Replace");
 
         // Concurrent `TRUNCATE` / `INSERT OVERWRITE` (`databend.replace-all = true`) must fail closed.
         let truncated = table_with_chain(&[
             (100, None, Operation::Append, false),
             (101, Some(100), Operation::Delete, true),
         ]);
-        let err = validate_occ_snapshot_chain_rebase(&truncated, Some(100), &targets, false)
-            .await
-            .unwrap_err();
+        let err = validate_occ_snapshot_chain_rebase(
+            &truncated,
+            Some(100),
+            &targets,
+            OccCommitKind::MatchedRowMutation,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.message()
                 .contains("overwritten or truncated concurrently")
         );
 
         // Diverged branch where base snapshot 999 is not an ancestor must fail closed.
-        let err_div = validate_occ_snapshot_chain_rebase(&appended, Some(999), &targets, false)
-            .await
-            .unwrap_err();
+        let err_div = validate_occ_snapshot_chain_rebase(
+            &appended,
+            Some(999),
+            &targets,
+            OccCommitKind::MatchedRowMutation,
+        )
+        .await
+        .unwrap_err();
         assert!(err_div.message().contains("diverged from base snapshot"));
 
         // Retry loop recovers cleanly after transient 409 conflicts across concurrent appends.
@@ -424,7 +498,7 @@ mod tests {
             &base_tbl,
             Some(100),
             &targets,
-            false,
+            OccCommitKind::MatchedRowMutation,
             || {
                 let t = appended.clone();
                 async move { Ok(t) }

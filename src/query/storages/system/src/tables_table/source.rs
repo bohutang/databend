@@ -355,9 +355,13 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
         db_task: DbTask,
         runtime: &RuntimeMeta,
     ) -> Result<Option<ReadyBatch>> {
-        let is_iceberg_catalog = db_task.catalog.info().catalog_type() == CatalogType::Iceberg;
-        let mock_table = db_task.catalog.is_external()
-            && (self.plan.only_get_name || (is_iceberg_catalog && self.plan.iceberg_metadata_free));
+        let is_external_db =
+            db_task.catalog.is_external() && !db_task.db.engine().eq_ignore_ascii_case("SYSTEM");
+        let is_iceberg_db =
+            is_external_db && db_task.catalog.info().catalog_type() == CatalogType::Iceberg;
+        let mock_table = WITHOUT_VIEW
+            && is_external_db
+            && (self.plan.only_get_name || (is_iceberg_db && self.plan.iceberg_metadata_free));
         let default_catalog = db_task.catalog.info().catalog_type() == CatalogType::Default;
 
         // 1. Explicit table name filter path.
@@ -504,7 +508,7 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
         // `NameFilter` (`LIKE` / name predicates) on `GlobalQueryRuntime` before touching object
         // storage, and either emit zero-IO `ReadyBatch::ExternalNames` chunks (for metadata-free
         // `mock_table` projections) or load bounded `BATCH_SIZE` chunks via `mget_tables`.
-        if !WITH_HISTORY && db_task.catalog.is_external() {
+        if !WITH_HISTORY && is_external_db {
             let names = match db_task
                 .catalog
                 .list_tables_names(&self.tenant, &db_task.db_name)
@@ -1057,27 +1061,23 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> Processor
                     names,
                     refresh,
                 }) => {
-                    let mut tables = catalog
+                    let tables = catalog
                         .mget_tables(&self.shared.tenant, &db_name, &names)
                         .await
                         .unwrap_or_default();
-                    let claimed = self.shared.queue.claim_rows(tables.len());
-                    if claimed == 0 || tables.is_empty() {
+                    if tables.is_empty() {
                         None
                     } else {
-                        tables.truncate(claimed);
-                        Some(
-                            self.shared
-                                .prepare_ready_tables_batch(
-                                    catalog_name,
-                                    db_name,
-                                    db_id,
-                                    tables,
-                                    refresh,
-                                    &runtime,
-                                )
-                                .await?,
-                        )
+                        self.shared
+                            .split_and_prepare_loaded_tables(
+                                &catalog_name,
+                                &db_name,
+                                db_id,
+                                refresh,
+                                tables,
+                                &runtime,
+                            )
+                            .await?
                     }
                 }
                 CatalogWorkItem::Chunk(ChunkTask::ExternalNames {

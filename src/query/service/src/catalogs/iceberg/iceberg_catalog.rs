@@ -62,6 +62,7 @@ use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
 use databend_common_meta_app::schema::ListSequencesReq;
+use databend_common_meta_app::schema::ListTableCopiedFileReply;
 use databend_common_meta_app::schema::LockInfo;
 use databend_common_meta_app::schema::LockMeta;
 use databend_common_meta_app::schema::MVDefinition;
@@ -522,20 +523,34 @@ impl Catalog for IcebergCatalog {
     #[async_backtrace::framed]
     async fn get_table_copied_file_info(
         &self,
-        _tenant: &Tenant,
-        _db_name: &str,
-        _req: GetTableCopiedFileReq,
+        tenant: &Tenant,
+        db_name: &str,
+        req: GetTableCopiedFileReq,
     ) -> Result<GetTableCopiedFileReply> {
-        unimplemented!()
+        self.iceberg_catalog
+            .get_table_copied_file_info(tenant, db_name, req)
+            .await
+    }
+
+    #[async_backtrace::framed]
+    async fn list_table_copied_file_info(
+        &self,
+        tenant: &Tenant,
+        db_name: &str,
+        table_id: u64,
+    ) -> Result<ListTableCopiedFileReply> {
+        self.iceberg_catalog
+            .list_table_copied_file_info(tenant, db_name, table_id)
+            .await
     }
 
     #[async_backtrace::framed]
     async fn truncate_table(
         &self,
-        _table_info: &TableInfo,
-        _req: TruncateTableReq,
+        table_info: &TableInfo,
+        req: TruncateTableReq,
     ) -> Result<TruncateTableReply> {
-        unimplemented!()
+        self.iceberg_catalog.truncate_table(table_info, req).await
     }
 
     #[async_backtrace::framed]

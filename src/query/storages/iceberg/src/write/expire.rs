@@ -49,10 +49,10 @@ use crate::catalog::commit_client::is_retryable_commit_conflict;
 use crate::io::IcebergFileIO;
 use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::cache::invalidate_table_statistics;
-use crate::meta::copy_history::COPY_HISTORY_LOCATION_SUMMARY_KEY;
 use crate::meta::manifest_io::load_manifest_cached;
 use crate::meta::manifest_io::load_manifest_list_with_io;
 
+pub(crate) const PROP_GC_ENABLED: &str = "gc.enabled";
 pub(crate) const PROP_MAX_SNAPSHOT_AGE_MS: &str = "history.expire.max-snapshot-age-ms";
 pub(crate) const PROP_MIN_SNAPSHOTS_TO_KEEP: &str = "history.expire.min-snapshots-to-keep";
 const DEFAULT_MAX_SNAPSHOT_AGE_MS: i64 = 5 * 24 * 60 * 60 * 1000;
@@ -65,6 +65,25 @@ pub(crate) struct SnapshotExpirationPlan {
     pub retained_snapshot_ids: HashSet<i64>,
     pub expired_snapshot_ids: Vec<i64>,
     pub expired_ref_names: Vec<String>,
+    pub expected_ref_heads: Vec<(String, Option<i64>)>,
+}
+
+fn ensure_gc_enabled(properties: &std::collections::HashMap<String, String>) -> Result<()> {
+    for (k, raw) in properties {
+        if k.eq_ignore_ascii_case(PROP_GC_ENABLED) {
+            return match raw.trim().to_ascii_lowercase().as_str() {
+                "true" => Ok(()),
+                "false" => Err(ErrorCode::TableEngineNotSupported(
+                    "Cannot expire snapshots or purge files when Iceberg table property 'gc.enabled' is false"
+                        .to_string(),
+                )),
+                _ => Err(ErrorCode::TableOptionInvalid(format!(
+                    "Invalid Iceberg `{PROP_GC_ENABLED}`='{raw}': expected 'true' or 'false'"
+                ))),
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Computes which snapshots and non-`main` refs expire at `now_ms` according to table properties
@@ -73,6 +92,7 @@ pub(crate) fn plan_snapshot_expiration(
     metadata: &TableMetadata,
     now_ms: i64,
 ) -> Result<SnapshotExpirationPlan> {
+    ensure_gc_enabled(metadata.properties())?;
     let default_max_age_ms = match metadata.properties().get(PROP_MAX_SNAPSHOT_AGE_MS) {
         Some(raw) => {
             let parsed = raw.trim().parse::<i64>().map_err(|e| {
@@ -109,6 +129,7 @@ pub(crate) fn plan_snapshot_expiration(
 
     let mut retained = HashSet::new();
     let mut expired_ref_names = Vec::new();
+    let mut expected_ref_heads = Vec::new();
     if let Some(cur_id) = metadata.current_snapshot_id() {
         retained.insert(cur_id);
     }
@@ -120,6 +141,7 @@ pub(crate) fn plan_snapshot_expiration(
             let Some(head_id) = ref_val.get("snapshot-id").and_then(Value::as_i64) else {
                 continue;
             };
+            expected_ref_heads.push((ref_name.clone(), Some(head_id)));
             if ref_name == MAIN_BRANCH {
                 saw_main_branch = true;
             } else if let Some(max_ref_age_ms) =
@@ -159,15 +181,18 @@ pub(crate) fn plan_snapshot_expiration(
         }
     }
 
-    if !saw_main_branch && let Some(cur_id) = metadata.current_snapshot_id() {
-        retain_branch_ancestors(
-            metadata,
-            cur_id,
-            default_min_keep,
-            default_max_age_ms,
-            now_ms,
-            &mut retained,
-        );
+    if !saw_main_branch {
+        expected_ref_heads.push((MAIN_BRANCH.to_string(), metadata.current_snapshot_id()));
+        if let Some(cur_id) = metadata.current_snapshot_id() {
+            retain_branch_ancestors(
+                metadata,
+                cur_id,
+                default_min_keep,
+                default_max_age_ms,
+                now_ms,
+                &mut retained,
+            );
+        }
     }
 
     // Any snapshot younger than `default_max_age_ms` is preserved even if detached from branch history.
@@ -186,11 +211,13 @@ pub(crate) fn plan_snapshot_expiration(
         .collect();
     expired_snapshot_ids.sort_unstable();
     expired_ref_names.sort_unstable();
+    expected_ref_heads.sort_by(|a, b| a.0.cmp(&b.0));
 
     Ok(SnapshotExpirationPlan {
         retained_snapshot_ids: retained,
         expired_snapshot_ids,
         expired_ref_names,
+        expected_ref_heads,
     })
 }
 
@@ -249,14 +276,6 @@ async fn collect_referenced_files_for_snapshots(
             continue;
         };
         paths.insert(snap.manifest_list().to_string());
-        if let Some(copy_sidecar) = snap
-            .summary()
-            .additional_properties
-            .get(COPY_HISTORY_LOCATION_SUMMARY_KEY)
-            .filter(|s| !s.is_empty())
-        {
-            paths.insert(copy_sidecar.clone());
-        }
         if let Some(stat_file) = metadata.statistics_for_snapshot(snap_id) {
             paths.insert(stat_file.statistics_path.clone());
         }
@@ -375,13 +394,15 @@ impl IcebergTable {
                 )
                 .await?;
 
-                let orphan_paths: Vec<String> = expired_candidates
+                let mut orphan_paths: Vec<String> = expired_candidates
                     .into_iter()
                     .filter(|p| !live_paths.contains(p))
                     .collect();
 
-                let mut updates =
-                    Vec::with_capacity(plan.expired_ref_names.len() + usize::from(!plan.expired_snapshot_ids.is_empty()));
+                let mut updates = Vec::with_capacity(
+                    plan.expired_ref_names.len()
+                        + usize::from(!plan.expired_snapshot_ids.is_empty()),
+                );
                 for ref_name in plan.expired_ref_names {
                     updates.push(TableUpdate::RemoveSnapshotRef { ref_name });
                 }
@@ -391,19 +412,42 @@ impl IcebergTable {
                     });
                 }
 
-                let requirements = vec![
-                    TableRequirement::UuidMatch { uuid: meta.uuid() },
-                    TableRequirement::RefSnapshotIdMatch {
-                        r#ref: MAIN_BRANCH.to_string(),
-                        snapshot_id: meta.current_snapshot_id(),
-                    },
-                ];
+                // Guard every known branch/tag reference (not only `main`) so concurrent branch
+                // advancement triggers a CAS retry instead of losing newly referenced files.
+                let mut requirements = Vec::with_capacity(1 + plan.expected_ref_heads.len());
+                requirements.push(TableRequirement::UuidMatch { uuid: meta.uuid() });
+                for (ref_name, snapshot_id) in plan.expected_ref_heads {
+                    requirements.push(TableRequirement::RefSnapshotIdMatch {
+                        r#ref: ref_name,
+                        snapshot_id,
+                    });
+                }
 
                 match committer
                     .commit_updates(&latest, requirements, updates)
                     .await
                 {
                     Ok(committed) => {
+                        if !orphan_paths.is_empty() {
+                            // Also protect any brand-new snapshots introduced on newly created
+                            // references in the authoritative post-commit metadata.
+                            let newly_retained: HashSet<i64> = committed
+                                .metadata()
+                                .snapshots()
+                                .map(|s| s.snapshot_id())
+                                .filter(|id| !plan.retained_snapshot_ids.contains(id))
+                                .collect();
+                            if !newly_retained.is_empty() {
+                                let newly_live = collect_referenced_files_for_snapshots(
+                                    &committed,
+                                    &newly_retained,
+                                    true,
+                                    false,
+                                )
+                                .await?;
+                                orphan_paths.retain(|p| !newly_live.contains(p));
+                            }
+                        }
                         if !orphan_paths.is_empty() {
                             let file_io = committed.file_io().clone();
                             let concurrency = EXPIRE_IO_CONCURRENCY.min(orphan_paths.len()).max(1);
@@ -559,5 +603,18 @@ mod tests {
         assert_eq!(default_plan.expired_ref_names, vec![
             "stale_tag".to_string()
         ]);
+        assert_eq!(default_plan.expected_ref_heads, vec![
+            ("main".to_string(), Some(4)),
+            ("release_v1".to_string(), Some(2)),
+            ("stale_tag".to_string(), Some(1)),
+        ]);
+
+        // `gc.enabled = false` must block expiration before committing or deleting any files.
+        let gc_disabled = build_chain_metadata(HashMap::from([
+            (PROP_GC_ENABLED.to_string(), "false".to_string()),
+            (PROP_MAX_SNAPSHOT_AGE_MS.to_string(), "0".to_string()),
+        ]));
+        let gc_err = plan_snapshot_expiration(&gc_disabled, 10_000).unwrap_err();
+        assert!(gc_err.message().contains("gc.enabled"));
     }
 }

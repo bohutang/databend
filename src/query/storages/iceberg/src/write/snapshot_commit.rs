@@ -52,7 +52,6 @@ use crate::catalog::commit_client::COMMIT_CONFLICT_MARKER;
 use crate::catalog::commit_client::IcebergCommitBackend;
 use crate::io::IcebergFileIO;
 use crate::meta::cache::invalidate_table_statistics;
-use crate::meta::copy_history::REPLACE_ALL_SUMMARY_KEY;
 use crate::meta::lineage::resolve_manifest_entries_lineage;
 use crate::meta::manifest_io::CompatManifestWriter;
 use crate::meta::manifest_io::load_manifest_cached;
@@ -630,9 +629,6 @@ pub(crate) async fn commit_replace_all(
         &summary_collector,
         current_snapshot.as_ref().map(|s| s.summary()),
     );
-    summary
-        .additional_properties
-        .insert(REPLACE_ALL_SUMMARY_KEY.to_string(), "true".to_string());
     summary.additional_properties.extend(extra_summary_props);
     let requirements = replace_all_requirements(&metadata);
     let committed = write_manifest_list_and_commit(

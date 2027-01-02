@@ -16,12 +16,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::StagedExternalCtas;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_api::TableApi;
 use databend_common_meta_app::schema::CatalogOption;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableReply;
@@ -32,8 +34,11 @@ use databend_common_meta_app::schema::DatabaseMeta;
 use databend_common_meta_app::schema::DropTableByIdReq;
 use databend_common_meta_app::schema::DropTableReply;
 use databend_common_meta_app::schema::IcebergCatalogOption;
+use databend_common_meta_app::schema::TruncateTableReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
+use databend_common_meta_app::schema::external_table_id;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_users::UserApiProvider;
 use databend_meta_client::types::SeqV;
 use educe::Educe;
 use futures::StreamExt;
@@ -87,7 +92,7 @@ impl IcebergDatabase {
 
         Self { ctl, info, ident }
     }
-    pub(crate) async fn stage_ctas(&self, req: CreateTableReq) -> Result<StagedExternalCtas> {
+    pub(crate) async fn stage_ctas(&self, req: CreateTableReq) -> Result<Option<StagedExternalCtas>> {
         let catalog = self.ctl.iceberg_catalog()?;
         let catalog_info = self.ctl.info();
         stage_iceberg_ctas(catalog, catalog_info, &self.ident, self.name(), req).await
@@ -321,6 +326,7 @@ impl Database for IcebergDatabase {
                     ))
                 })?,
         };
+        let created_uuid = created.metadata().uuid();
         if created.metadata().format_version() < format_version {
             let refreshed = with_refreshing_credentials(catalog, created)?;
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
@@ -334,9 +340,11 @@ impl Database for IcebergDatabase {
                 )
                 .await?;
         }
+        let table_id =
+            external_table_id(&catalog_info.name_ident.tenant, created_uuid.as_bytes());
         evict_table_cache_cluster(&catalog_info, self.name(), req.table_name()).await;
         Ok(CreateTableReply {
-            table_id: 0,
+            table_id,
             table_id_seq: Some(0),
             db_id: 0,
             new_table: true,
@@ -364,6 +372,17 @@ impl Database for IcebergDatabase {
                 Err(err)
             }
         } else {
+            if req.tb_id != 0
+                && let Some(user_mgr) = GlobalInstance::try_get::<Arc<UserApiProvider>>()
+            {
+                let _ = user_mgr
+                    .get_meta_store_client()
+                    .truncate_table(TruncateTableReq {
+                        table_id: req.tb_id,
+                        batch_size: None,
+                    })
+                    .await;
+            }
             evict_table_cache_cluster(&info, self.name(), &req.table_name).await;
             Ok(DropTableReply {})
         }

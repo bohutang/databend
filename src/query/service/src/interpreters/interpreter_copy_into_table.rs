@@ -25,6 +25,7 @@ use databend_common_ast::ast::CopySchemaEvolutionOptions;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::StageTableInfo;
+use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_compress::CompressAlgorithm;
 use databend_common_compress::DecompressDecoder;
@@ -249,8 +250,10 @@ impl CopyIntoTableInterpreter {
         PhysicalPlan,
         Vec<UpdateStreamMetaReq>,
         Option<TableSchemaRef>,
+        Option<Arc<dyn Table>>,
     )> {
         let mut new_schema = None;
+        let mut evolved_target_table = None;
         let mut update_stream_meta_reqs = vec![];
         let enable_distributed = plan.enable_distributed && !requires_local_write(&table_info);
         // Partition planning of the source reads it to keep each file in one part for
@@ -332,6 +335,7 @@ impl CopyIntoTableInterpreter {
                 table_info = evolved_tbl.get_table_info().clone();
                 let authoritative = table_info.schema();
                 new_schema = Some(authoritative.clone());
+                evolved_target_table = Some(evolved_tbl);
                 authoritative
             } else {
                 table_info.meta.schema = schema.clone();
@@ -373,7 +377,12 @@ impl CopyIntoTableInterpreter {
         let mut next_plan_id = 0;
         root.adjust_plan_id(&mut next_plan_id);
 
-        Ok((root, update_stream_meta_reqs, new_schema))
+        Ok((
+            root,
+            update_stream_meta_reqs,
+            new_schema,
+            evolved_target_table,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -945,6 +954,7 @@ impl CopyIntoTableInterpreter {
     }
 
     /// Build commit insertion pipeline.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_insertion(
         &self,
         main_pipeline: &mut Pipeline,
@@ -955,15 +965,22 @@ impl CopyIntoTableInterpreter {
         path_prefix: Option<String>,
         table_meta_timestamps: TableMetaTimestamps,
         new_schema: Option<TableSchemaRef>,
+        evolved_target_table: Option<Arc<dyn Table>>,
     ) -> Result<()> {
         let ctx = self.ctx.clone();
-        let mut to_table = ctx
-            .get_table(
+        let mut to_table = if let Some(evolved_tbl) = evolved_target_table {
+            // Preserve the exact evolved table handle (UUID, schema ID, and partition spec ID)
+            // bound during physical planning so `verify_compatible_write_metadata` detects any
+            // concurrent drop/recreate or incompatible schema mutation before commit.
+            evolved_tbl
+        } else {
+            ctx.get_table(
                 plan.catalog_info.catalog_name(),
                 &plan.database_name,
                 &plan.table_name,
             )
-            .await?;
+            .await?
+        };
 
         let mut prev_snapshot_id = None;
 
@@ -971,35 +988,23 @@ impl CopyIntoTableInterpreter {
         {
             let mut table_info = to_table.get_table_info().clone();
             let engine_kind = StorageEngineKind::from_engine(to_table.engine());
-            if let Some(new_schema) = new_schema {
-                match engine_kind {
-                    StorageEngineKind::FuseBacked => {
-                        let fuse_table = FuseTable::try_from_table(to_table.as_ref())?;
-                        let base_snapshot = fuse_table.read_table_snapshot().await?;
-                        prev_snapshot_id = base_snapshot.snapshot_id().map(|(id, _)| id);
+            if let Some(new_schema) = new_schema
+                && engine_kind == StorageEngineKind::FuseBacked
+            {
+                let fuse_table = FuseTable::try_from_table(to_table.as_ref())?;
+                let base_snapshot = fuse_table.read_table_snapshot().await?;
+                prev_snapshot_id = base_snapshot.snapshot_id().map(|(id, _)| id);
 
-                        table_info.meta.fill_field_comments();
-                        while table_info.meta.field_comments.len() < new_schema.fields.len() {
-                            table_info.meta.field_comments.push("".to_string());
-                        }
-                        table_info.meta.schema = new_schema;
-                        to_table = FuseTable::create_and_refresh_table_info(
-                            table_info,
-                            ctx.get_settings().get_s3_storage_class()?,
-                        )?
-                        .into();
-                    }
-                    StorageEngineKind::Iceberg => {
-                        // Reload the post-evolution table directly from the catalog rather than
-                        // QueryContext's per-query `tables_refs` cache so `IcebergCommitSink`
-                        // binds to the newly committed `current-schema-id`.
-                        let catalog = ctx.get_catalog(plan.catalog_info.catalog_name()).await?;
-                        to_table = catalog
-                            .get_table(&ctx.get_tenant(), &plan.database_name, &plan.table_name)
-                            .await?;
-                    }
-                    _ => {}
+                table_info.meta.fill_field_comments();
+                while table_info.meta.field_comments.len() < new_schema.fields.len() {
+                    table_info.meta.field_comments.push("".to_string());
                 }
+                table_info.meta.schema = new_schema;
+                to_table = FuseTable::create_and_refresh_table_info(
+                    table_info,
+                    ctx.get_settings().get_s3_storage_class()?,
+                )?
+                .into();
             }
 
             let copied_files_meta_req = if engine_kind.supports_copy_load_history() {
@@ -1151,7 +1156,7 @@ impl Interpreter for CopyIntoTableInterpreter {
                 TableMetaTimestamps::new(None, Duration::hours(1))
             };
 
-            let (physical_plan, update_stream_meta, new_schema) = self
+            let (physical_plan, update_stream_meta, new_schema, evolved_target_table) = self
                 .build_physical_plan(
                     to_table.get_table_info().clone(),
                     &self.plan,
@@ -1183,6 +1188,7 @@ impl Interpreter for CopyIntoTableInterpreter {
                     self.plan.path_prefix.clone(),
                     table_meta_timestamps,
                     new_schema,
+                    evolved_target_table,
                 )
                 .await?;
             }

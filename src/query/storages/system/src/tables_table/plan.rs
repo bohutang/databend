@@ -54,7 +54,6 @@ const ICEBERG_LIST_DERIVABLE_COLUMNS: &[&str] = &[
     "database",
     "database_id",
     "name",
-    "table_id",
     "engine",
     "engine_full",
     "cluster_by",

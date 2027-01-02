@@ -134,10 +134,7 @@ pub enum StagedExternalCtas {
     AlreadyExistsSkip,
     /// Staged target `TableInfo` ready for data-file writes, deferring catalog publication or
     /// atomic replacement until `commit_insertion` completes without error.
-    Staged {
-        table_info: Box<TableInfo>,
-        rollback_drop_on_error: bool,
-    },
+    Staged(Box<TableInfo>),
 }
 
 #[async_trait::async_trait]

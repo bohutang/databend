@@ -250,7 +250,6 @@ impl TableContextCopy for QueryContext {
             .get_enable_purge_duplicated_files_in_copy()?;
 
         let tenant = self.get_tenant();
-        let expire_hours = self.get_settings().get_load_file_metadata_expire_hours()?;
         let catalog = self.get_catalog(catalog_name).await?;
         let table = catalog
             .get_table(&tenant, database_name, table_name)
@@ -280,20 +279,15 @@ impl TableContextCopy for QueryContext {
                     }
                 })
                 .collect::<Vec<_>>();
+            let req = GetTableCopiedFileReq {
+                table_id,
+                files: files.clone(),
+            };
             let start_request = Instant::now();
-            let copied_files =
-                if let Some(engine_copied) = table.get_copied_files(&files, expire_hours).await? {
-                    engine_copied
-                } else {
-                    let req = GetTableCopiedFileReq {
-                        table_id,
-                        files: files.clone(),
-                    };
-                    catalog
-                        .get_table_copied_file_info(&tenant, database_name, req)
-                        .await?
-                        .file_info
-                };
+            let copied_files = catalog
+                .get_table_copied_file_info(&tenant, database_name, req)
+                .await?
+                .file_info;
 
             metrics_inc_copy_filter_out_copied_files_request_milliseconds(
                 Instant::now().duration_since(start_request).as_millis() as u64,

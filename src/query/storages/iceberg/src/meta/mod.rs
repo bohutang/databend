@@ -13,7 +13,6 @@
 // limitations under the License.
 
 pub(crate) mod cache;
-pub(crate) mod copy_history;
 pub(crate) mod defaults;
 pub(crate) mod lineage;
 pub(crate) mod manifest_index;
