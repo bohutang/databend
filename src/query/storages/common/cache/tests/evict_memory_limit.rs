@@ -179,6 +179,7 @@ fn test_chunk_cache_streaming_scan_does_not_accumulate_query_mem_stat() {
     let _ = databend_common_base::runtime::MemStatBuffer::flush_current::<false>(0);
 
     assert_eq!(cache.resident_bytes(), block_count * block_bytes);
+    assert_eq!(cache.live_bytes(), block_count * block_bytes);
     assert_eq!(
         query.get_memory_usage(),
         0,
@@ -189,4 +190,142 @@ fn test_chunk_cache_streaming_scan_does_not_accumulate_query_mem_stat() {
         1,
         "StorageChunkCache retained an Arc<MemStat> reference to a finished query"
     );
+}
+
+#[test]
+fn test_reader_held_evicted_chunks_pin_budget_and_fallback_to_query_mem_stat() {
+    set_alloc_error_hook();
+    ThreadTracker::init();
+    let storage_dir = tempfile::TempDir::new().unwrap();
+    // 4 MiB total cap across 16 shards => 256 KiB per-shard cap.
+    let cache_cap = 4 << 20;
+    let unit_bytes = 256 << 10;
+    let cache = StorageChunkCache::with_capacity(cache_cap);
+    let pin_query = MemStat::create("pin-cache-budget".to_string());
+    pin_query.set_limit(16 << 20, false);
+    let overflow_query = MemStat::create("overflow-while-pinned".to_string());
+    overflow_query.set_limit(16 << 20, false);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let op = Operator::new(Fs::default().root(storage_dir.path().to_str().unwrap()))
+            .unwrap()
+            .finish();
+        let settings = databend_storages_common_io::ReadSettings::default();
+        let units = [(0_u32, 0..(unit_bytes as u64))];
+        op.write("pin/warmup.parquet", vec![0_u8; 4096])
+            .await
+            .unwrap();
+        let _ = cache
+            .read_units(
+                &op,
+                "pin/warmup.parquet",
+                &[(0_u32, 0..4096)],
+                CacheFill::ReadWrite,
+                &settings,
+            )
+            .await
+            .unwrap();
+        cache.evict_objects(&op, &["pin/warmup.parquet".to_string()]);
+
+        // Read enough distinct 256 KiB blocks while holding every `UnitsRead` so the full 4 MiB
+        // cache budget becomes pinned by active reader handles (including any shard collisions
+        // whose LRU eviction leaves the buffer alive in `held`).
+        let mut held = Vec::new();
+        for i in 0..64usize {
+            if cache.live_bytes() == cache_cap {
+                break;
+            }
+            let path = format!("pin/hold_{i}.parquet");
+            op.write(&path, vec![(i as u8).wrapping_add(1); unit_bytes])
+                .await
+                .unwrap();
+            let mut payload = ThreadTracker::new_tracking_payload();
+            payload.mem_stat = Some(pin_query.clone());
+            let read_fut = {
+                let _tracking = ThreadTracker::tracking(payload);
+                ThreadTracker::tracking_future(cache.read_units(
+                    &op,
+                    &path,
+                    &units,
+                    CacheFill::ReadWrite,
+                    &settings,
+                ))
+            };
+            held.push(read_fut.await.unwrap());
+        }
+        assert_eq!(cache.live_bytes(), cache_cap);
+
+        // With the entire 4 MiB budget pinned by `held`, reading 4 more 256 KiB blocks (1 MiB)
+        // must NOT allocate additional globally-charged buffers beyond `cache_cap`: `live_bytes()`
+        // stays capped at `cache_cap`, and the uncached data stays accounted to `overflow_query`.
+        let mut overflow_held = Vec::new();
+        for i in 0..4usize {
+            let path = format!("pin/overflow_{i}.parquet");
+            op.write(&path, vec![0xAB; unit_bytes]).await.unwrap();
+            let mut payload = ThreadTracker::new_tracking_payload();
+            payload.mem_stat = Some(overflow_query.clone());
+            let read_fut = {
+                let _tracking = ThreadTracker::tracking(payload);
+                ThreadTracker::tracking_future(cache.read_units(
+                    &op,
+                    &path,
+                    &units,
+                    CacheFill::ReadWrite,
+                    &settings,
+                ))
+            };
+            overflow_held.push(read_fut.await.unwrap());
+            let _ = databend_common_base::runtime::MemStatBuffer::flush_current::<false>(0);
+            assert!(
+                cache.live_bytes() <= cache_cap,
+                "globally charged live bytes {} exceeded configured cap {}",
+                cache.live_bytes(),
+                cache_cap
+            );
+        }
+        assert_eq!(cache.live_bytes(), cache_cap);
+        assert!(
+            overflow_query.get_memory_usage() >= 4 * unit_bytes,
+            "expected uncached fallback buffers (>= {}) to stay charged to overflow_query, got {}",
+            4 * unit_bytes,
+            overflow_query.get_memory_usage()
+        );
+        drop(overflow_held);
+        let _ = databend_common_base::runtime::MemStatBuffer::flush_current::<false>(0);
+
+        // Once the readers release their held buffers, the pinned charges drop back to 0 and
+        // fresh reads are admitted into `StorageChunkCache` again without charging the query.
+        drop(held);
+        assert_eq!(cache.resident_bytes(), 0);
+        assert_eq!(cache.live_bytes(), 0);
+
+        op.write("pin/recovered.parquet", vec![0xCD; unit_bytes])
+            .await
+            .unwrap();
+        let recovered_query = MemStat::create("recovered-after-unpin".to_string());
+        recovered_query.set_limit(8 << 20, false);
+        let mut payload = ThreadTracker::new_tracking_payload();
+        payload.mem_stat = Some(recovered_query.clone());
+        let read_fut = {
+            let _tracking = ThreadTracker::tracking(payload);
+            ThreadTracker::tracking_future(cache.read_units(
+                &op,
+                "pin/recovered.parquet",
+                &units,
+                CacheFill::ReadWrite,
+                &settings,
+            ))
+        };
+        let res = read_fut.await.unwrap();
+        drop(res);
+        let _ = databend_common_base::runtime::MemStatBuffer::flush_current::<false>(0);
+        assert_eq!(cache.resident_bytes(), unit_bytes);
+        assert_eq!(cache.live_bytes(), unit_bytes);
+        assert_eq!(recovered_query.get_memory_usage(), 0);
+    });
+    drop(rt);
 }
