@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
 use std::fmt::Display;
 use std::fmt::Formatter;
 
@@ -130,7 +131,7 @@ pub struct PoolStats {
 }
 
 /// Type-erased storage for all kinds. Implementations decide capacity and eviction.
-pub trait KindStore: Send + Sync {
+pub trait KindStore: Any + Send + Sync {
     /// False when the kind or its pool is turned off; callers then skip every tier.
     fn is_enabled(&self, kind: CacheKind) -> bool;
 

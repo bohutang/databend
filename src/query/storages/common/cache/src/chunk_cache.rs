@@ -32,6 +32,7 @@ use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -66,6 +67,7 @@ use crate::UnitsRead;
 use crate::backend::ShrinkReport;
 use crate::handle::cache_ref::Charge;
 use crate::handle::cache_ref::Usage;
+use crate::shared::SharedStore;
 
 /// Immutable Parquet / index / sidecar files up to this size (`256 KiB`) can be fetched in a
 /// single `0..file_size` read, decoding the footer and serving all column chunks from RAM
@@ -152,13 +154,14 @@ struct CachedChunk {
     bytes: Bytes,
 }
 
-/// Refcounted byte buffer attached to a [`Charge`] on [`StorageChunkCache::live_usage`] via
-/// [`Bytes::from_owner`]. Every `Bytes::clone` and `Bytes::slice` handed out to readers shares
-/// ownership of this value, so an LRU-evicted buffer keeps its cache-budget reservation until the
-/// last reader drops its slice.
+/// Refcounted byte buffer attached to [`Charge`]s on [`StorageChunkCache::live_usage`] (and the
+/// shared `Pool::Data` budget when linked to [`SharedStore`]) via [`Bytes::from_owner`]. Every
+/// `Bytes::clone` and `Bytes::slice` handed out to readers shares ownership of this value, so an
+/// LRU-evicted buffer keeps its cache-budget reservations until the last reader drops its slice.
 struct ChargedChunk {
     bytes: Box<[u8]>,
-    _charge: Charge,
+    _own_charge: Charge,
+    _pool_charge: Option<Charge>,
 }
 
 impl AsRef<[u8]> for ChargedChunk {
@@ -346,6 +349,10 @@ impl ChunkCacheLimits {
     }
 }
 
+pub(crate) struct SharedDataPoolHandle {
+    pub(crate) store: Weak<SharedStore>,
+}
+
 pub struct StorageChunkCache {
     shards: [Mutex<ShardState>; NUM_SHARDS],
     /// Bytes currently indexed inside the shard LRU maps (`in_cache_size`).
@@ -353,6 +360,9 @@ pub struct StorageChunkCache {
     /// All live globally-charged bytes admitted by this cache, including entries evicted from the
     /// LRU maps whose `Bytes` clones/slices are still held by active readers.
     live_usage: Arc<Usage>,
+    /// Optional weak link to `SharedStore` so compressed chunks and decoded `Pool::Data` arrays
+    /// enforce a single combined `pool:data` live byte limit.
+    shared_data_pool: OnceLock<SharedDataPoolHandle>,
     total_cap: AtomicUsize,
     limits: Mutex<ChunkCacheLimits>,
     default_pool_cap: usize,
@@ -399,6 +409,7 @@ impl StorageChunkCache {
             shards: std::array::from_fn(|_| Mutex::new(ShardState::new(per_shard))),
             total_resident: AtomicUsize::new(0),
             live_usage: Arc::new(Usage::default()),
+            shared_data_pool: OnceLock::new(),
             total_cap: AtomicUsize::new(effective),
             limits: Mutex::new(initial),
             default_pool_cap: pool_cap_bytes,
@@ -481,6 +492,51 @@ impl StorageChunkCache {
         }
         drop(limits);
         drop(evicted);
+        if let Some(excess) = self
+            .live_usage
+            .resident()
+            .checked_sub(effective)
+            .filter(|e| *e > 0)
+        {
+            self.evict_lru_for_budget(0, excess);
+        }
+    }
+
+    pub(crate) fn attach_shared_data_pool(&self, handle: SharedDataPoolHandle) {
+        let _ = self.shared_data_pool.set(handle);
+    }
+
+    /// Evicts LRU entries across shards starting at `start_shard` until at least `target_bytes`
+    /// of live budget have been freed (skipping entries whose buffers remain pinned by active
+    /// readers) or no cached LRU entries remain. Returns the number of LRU entries popped.
+    pub(crate) fn evict_lru_for_budget(&self, start_shard: usize, target_bytes: usize) -> usize {
+        if self.total_resident.load(Ordering::Relaxed) == 0 || target_bytes == 0 {
+            return 0;
+        }
+        let _unlimited = LimitMemGuard::enter_unlimited();
+        let before_live = self.live_usage.resident();
+        let mut popped = 0usize;
+        while before_live.saturating_sub(self.live_usage.resident()) < target_bytes {
+            let mut popped_in_pass = false;
+            for offset in 0..NUM_SHARDS {
+                let sidx = (start_shard + offset) % NUM_SHARDS;
+                let victim = self.shards[sidx].lock().pop_one_lru_entry();
+                if let Some((key, chunk, vlen)) = victim {
+                    popped += 1;
+                    popped_in_pass = true;
+                    self.apply_resident_delta(-(vlen as isize));
+                    drop(chunk);
+                    drop(key);
+                    if before_live.saturating_sub(self.live_usage.resident()) >= target_bytes {
+                        return popped;
+                    }
+                }
+            }
+            if !popped_in_pass {
+                break;
+            }
+        }
+        popped
     }
 
     /// Resizes or disables (`0`) the pool-level capacity constraint, immediately evicting excess
@@ -702,6 +758,11 @@ impl StorageChunkCache {
         if !self.can_admit_len(len) {
             return Ok(None);
         }
+        let shared_store = self.shared_data_pool.get().and_then(|h| h.store.upgrade());
+        let _admitting = shared_store.as_ref().map(|s| s.admit_data_pool());
+        if _admitting.is_some() && !self.can_admit_len(len) {
+            return Ok(None);
+        }
         let probe_key = RangeCacheKey {
             storage_id: storage_id.clone(),
             path: path.clone(),
@@ -725,43 +786,44 @@ impl StorageChunkCache {
             return Ok(None);
         }
 
-        // 2. Reserve `len` bytes against total live usage (`in_cache + reader_held_evicted <=
-        //    capacity_bytes`). If unpinned entries in other shards still occupy headroom, evict
-        //    LRU victims across shards until `try_charge` succeeds or no cached entries remain.
-        let mut charge = self.live_usage.try_charge(len, self.capacity_bytes());
-        if charge.is_none() {
-            'reclaim: loop {
-                if self.capacity_bytes() < len {
-                    break;
-                }
-                let mut popped_any = false;
-                for offset in 0..NUM_SHARDS {
-                    let sidx = (idx + offset) % NUM_SHARDS;
-                    let victim = self.shards[sidx].lock().pop_one_lru_entry();
-                    if let Some((key, chunk, vlen)) = victim {
-                        popped_any = true;
-                        self.apply_resident_delta(-(vlen as isize));
-                        drop(chunk);
-                        drop(key);
-                        charge = self.live_usage.try_charge(len, self.capacity_bytes());
-                        if charge.is_some() {
-                            break 'reclaim;
-                        }
-                    }
-                }
-                if !popped_any {
-                    break;
-                }
+        // 2. Reserve `len` bytes against this cache's own effective limit (`in_cache +
+        //    reader_held_evicted <= capacity_bytes`), evicting unpinned LRU entries across shards
+        //    if needed.
+        let mut own_charge = self.live_usage.try_charge(len, self.capacity_bytes());
+        while own_charge.is_none() {
+            let cap = self.capacity_bytes();
+            if cap < len {
+                break;
             }
+            let excess = (self.live_usage.resident() + len)
+                .saturating_sub(cap)
+                .max(1);
+            if self.evict_lru_for_budget(idx, excess) == 0 {
+                break;
+            }
+            own_charge = self.live_usage.try_charge(len, self.capacity_bytes());
         }
-        let Some(charge) = charge else {
+        let Some(own_charge) = own_charge else {
             return Ok(None);
+        };
+
+        // 3. When linked to `SharedStore`, also reserve `len` bytes against the unified
+        //    `Pool::Data` budget so decoded `column::Array`s and compressed chunks together never
+        //    exceed `pool:data`.
+        let pool_charge = if let Some(shared) = shared_store.as_ref() {
+            let Some(c) = shared.reserve_for_chunk_cache(self, idx, len) else {
+                return Ok(None);
+            };
+            Some(c)
+        } else {
+            None
         };
 
         with_global_cache_mem_stat(|| {
             let bytes = Bytes::from_owner(ChargedChunk {
                 bytes: Box::<[u8]>::from(slice),
-                _charge: charge,
+                _own_charge: own_charge,
+                _pool_charge: pool_charge,
             });
             // Long key strings (>= 512-byte allocator threshold) are re-allocated under the global
             // cache tracking scope so cached keys never retain a finished query's `MemStat`.

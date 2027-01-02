@@ -72,16 +72,26 @@ impl Drop for Charge {
     }
 }
 
-/// Charge for one admitted value, to its pool and its kind, released when the last
-/// `CacheRef` drops.
+/// Charge for one admitted value, to its pool and its kind (plus any cross-tier shared pool
+/// budget), released when the last `CacheRef` drops.
 pub struct Reservation {
     _charges: [Charge; 2],
+    _shared_pool: Option<Charge>,
 }
 
 impl Reservation {
     pub(crate) fn new(pool: Charge, kind: Charge) -> Self {
+        Self::with_shared_pool(pool, kind, None)
+    }
+
+    pub(crate) fn with_shared_pool(
+        pool: Charge,
+        kind: Charge,
+        shared_pool: Option<Charge>,
+    ) -> Self {
         Reservation {
             _charges: [pool, kind],
+            _shared_pool: shared_pool,
         }
     }
 }

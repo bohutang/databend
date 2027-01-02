@@ -1032,3 +1032,216 @@ fn test_concurrent_manager_capacity_updates_keep_stores_consistent() -> Result<(
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_shared_data_pool_unifies_decoded_array_and_chunk_cache_budget() -> Result<()> {
+    use arrow::array::UInt8Array;
+    use databend_storages_common_cache::CacheFill;
+    use databend_storages_common_cache::CachedColumnArray;
+    use databend_storages_common_cache::DiskCachedStorage;
+    use databend_storages_common_io::ReadSettings;
+    use opendal::Operator;
+    use opendal::services::Fs;
+
+    const POOL_CAP: usize = 64 * 1024 * 1024;
+    const UNIT_BYTES: usize = 2 * 1024 * 1024;
+
+    let storage_dir = TempDir::new().unwrap();
+    let op = Operator::new(Fs::default().root(storage_dir.path().to_str().unwrap()))
+        .unwrap()
+        .finish();
+    for idx in 0..28usize {
+        std::fs::write(
+            storage_dir.path().join(format!("chunk_{idx}.parquet")),
+            vec![(idx & 0xff) as u8; UNIT_BYTES],
+        )
+        .unwrap();
+    }
+
+    // `max_server_memory_usage = 640 MiB` with `data_max_ratio = 10` => `pool:data = 64 MiB`.
+    let config = CacheConfig {
+        data_max_ratio: 10,
+        ..shared_config()
+    };
+    let manager = CacheManager::try_new(&config, &(640 * MIB), "test", false)?;
+    let array_cache = manager.cache::<column::Array>();
+    let chunk_cache = manager.chunk_cache();
+    let storage = DiskCachedStorage::with_caches(op.clone(), None, chunk_cache.clone());
+    let kind = CacheKind::of::<column::Data>();
+    let settings = ReadSettings::default();
+
+    let make_decoded_array = |seed: u8| -> column::SizedColumnArray {
+        let arr = Arc::new(UInt8Array::from(vec![seed; 16]));
+        (CachedColumnArray::Arrow(arr), UNIT_BYTES)
+    };
+    let array_live = |mgr: &CacheManager| -> usize {
+        row(mgr, column::Array::NAME).map_or(0, |r| r.size as usize)
+    };
+    let assert_pool_bound = |mgr: &CacheManager, cap: usize| {
+        let combined = mgr.shared_data_pool_live_bytes().unwrap();
+        let decoded = array_live(mgr);
+        let chunks = mgr.chunk_cache().live_bytes();
+        assert_eq!(
+            combined,
+            decoded + chunks,
+            "shared data pool budget ({combined}) != decoded ({decoded}) + chunks ({chunks})"
+        );
+        assert!(
+            combined <= cap,
+            "combined live bytes ({combined}) exceeded pool:data cap ({cap})"
+        );
+    };
+
+    // 1. Fill 48 MiB (`24 * 2 MiB`) of decoded column arrays: 12 pinned by active readers (24 MiB)
+    //    and 12 unpinned (24 MiB).
+    let mut pinned_arrays = Vec::new();
+    for i in 0..24usize {
+        let r = array_cache.put(&format!("arr_{i}"), make_decoded_array(i as u8));
+        assert!(r.is_charged());
+        if i < 12 {
+            pinned_arrays.push(r);
+        }
+    }
+    assert_eq!(array_live(&manager), 48 * 1024 * 1024);
+    assert_pool_bound(&manager, POOL_CAP);
+
+    // 2. Attempt to fill 48 MiB (`24 * 2 MiB`) of compressed chunks while holding every admitted
+    //    chunk in `pinned_chunks`. Unpinned decoded arrays (24 MiB) must be evicted so chunks can
+    //    enter up to `24 MiB (pinned arrays) + 40 MiB (20 pinned chunks) == 64 MiB`, and the last
+    //    4 chunks must reject global cache admission instead of double-spending `pool:data`.
+    let mut pinned_chunks = Vec::new();
+    for i in 0..24usize {
+        let before_chunks = chunk_cache.live_bytes();
+        let units = [(0_u32, 0..(UNIT_BYTES as u64))];
+        let read = storage
+            .read_units(
+                kind,
+                &format!("chunk_{i}.parquet"),
+                &units,
+                CacheFill::ReadWrite,
+                &settings,
+            )
+            .await?;
+        assert_pool_bound(&manager, POOL_CAP);
+        if chunk_cache.live_bytes() > before_chunks {
+            pinned_chunks.push(read);
+        }
+    }
+    assert_eq!(pinned_arrays.len() * UNIT_BYTES, 24 * 1024 * 1024);
+    assert_eq!(pinned_chunks.len(), 20);
+    assert_eq!(chunk_cache.live_bytes(), 40 * 1024 * 1024);
+    assert_eq!(manager.shared_data_pool_live_bytes(), Some(POOL_CAP));
+
+    // Both tiers reject new global admissions while the entire 64 MiB budget is pinned, and
+    // `read_units` returns uncached `fetched` bytes instead of admitting into `chunk_cache`.
+    let rejected_arr = array_cache.put("arr_overflow", make_decoded_array(99));
+    assert!(!rejected_arr.is_charged());
+
+    let units = [(0_u32, 0..(UNIT_BYTES as u64))];
+    let overflow_read = storage
+        .read_units(
+            kind,
+            "chunk_27.parquet",
+            &units,
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await?;
+    assert!(overflow_read.cached.is_empty());
+    assert_eq!(overflow_read.unit(0).unwrap().len(), UNIT_BYTES);
+    assert_pool_bound(&manager, POOL_CAP);
+    drop(overflow_read);
+
+    // 3. Drop reader pins -> reverse direction: fill 48 MiB unpinned chunks, then 48 MiB decoded
+    //    arrays; unpinned chunks must be evicted so decoded arrays enter within the 64 MiB cap.
+    drop(pinned_chunks);
+    drop(pinned_arrays);
+    manager.set_cache_capacity("pool:data", 0)?;
+    assert_eq!(manager.shared_data_pool_live_bytes(), Some(0));
+    manager.set_cache_capacity("pool:data", POOL_CAP as u64)?;
+
+    for i in 0..24usize {
+        let units = [(0_u32, 0..(UNIT_BYTES as u64))];
+        let _ = storage
+            .read_units(
+                kind,
+                &format!("chunk_{i}.parquet"),
+                &units,
+                CacheFill::ReadWrite,
+                &settings,
+            )
+            .await?;
+        assert_pool_bound(&manager, POOL_CAP);
+    }
+    let chunks_before_arrays = chunk_cache.resident_bytes();
+    assert!(chunks_before_arrays > 32 * 1024 * 1024);
+    for i in 0..24usize {
+        let r = array_cache.put(&format!("rev_arr_{i}"), make_decoded_array(i as u8));
+        assert!(r.is_charged());
+        assert_pool_bound(&manager, POOL_CAP);
+    }
+    assert!(chunk_cache.resident_bytes() < chunks_before_arrays);
+    assert!(array_live(&manager) >= 32 * 1024 * 1024);
+    assert_eq!(manager.shared_data_pool_live_bytes(), Some(POOL_CAP));
+
+    // 4. Downsize `pool:data` to 32 MiB while both tiers hold unpinned entries -> combined live
+    //    bytes must immediately shrink to `<= 32 MiB`.
+    manager.set_cache_capacity("pool:data", (32 * 1024 * 1024) as u64)?;
+    assert_pool_bound(&manager, 32 * 1024 * 1024);
+
+    // Disable and restore `memory_cache_table_data` (`column::Array`), then disable `pool:data`.
+    manager.set_cache_capacity(column::Array::NAME, 0)?;
+    assert_eq!(manager.shared_data_pool_live_bytes(), Some(0));
+    manager.set_cache_capacity_default(column::Array::NAME)?;
+    let restored = array_cache.put("after_default", make_decoded_array(7));
+    assert!(restored.is_charged());
+    assert_pool_bound(&manager, 32 * 1024 * 1024);
+    drop(restored);
+    manager.set_cache_capacity("pool:data", 0)?;
+    assert_eq!(manager.shared_data_pool_live_bytes(), Some(0));
+
+    // 5. Startup `data_max_ratio == 0` -> runtime `set_cache_capacity("pool:data", 8 MiB)` while a
+    //    reader still holds a 2 MiB chunk admitted before `pool:data` was enabled: surviving chunks
+    //    must already count toward the 8 MiB shared pool budget.
+    let startup_zero_mgr = CacheManager::try_new(&shared_config(), &(640 * MIB), "test0", false)?;
+    let startup_storage = DiskCachedStorage::with_caches(op, None, startup_zero_mgr.chunk_cache());
+    let units = [(0_u32, 0..(UNIT_BYTES as u64))];
+    let held_before_enable = startup_storage
+        .read_units(
+            kind,
+            "chunk_0.parquet",
+            &units,
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await?;
+    assert_eq!(startup_zero_mgr.chunk_cache().live_bytes(), UNIT_BYTES);
+    assert_eq!(
+        startup_zero_mgr.shared_data_pool_live_bytes(),
+        Some(UNIT_BYTES)
+    );
+    startup_zero_mgr.set_cache_capacity("pool:data", (8 * 1024 * 1024) as u64)?;
+    let startup_arrays = startup_zero_mgr.cache::<column::Array>();
+    let mut post_enable_held = Vec::new();
+    for i in 0..4usize {
+        post_enable_held.push(startup_arrays.put(&format!("s_{i}"), make_decoded_array(i as u8)));
+    }
+    // 2 MiB held chunk + 3 * 2 MiB arrays = 8 MiB; the 4th 2 MiB array must be rejected!
+    assert_eq!(
+        post_enable_held.iter().filter(|r| r.is_charged()).count(),
+        3
+    );
+    assert_eq!(
+        startup_zero_mgr.shared_data_pool_live_bytes(),
+        Some(8 * 1024 * 1024)
+    );
+    drop(held_before_enable);
+    let after_drop = startup_arrays.put("s_after_drop", make_decoded_array(55));
+    assert!(after_drop.is_charged());
+    assert_eq!(
+        startup_zero_mgr.shared_data_pool_live_bytes(),
+        Some(8 * 1024 * 1024)
+    );
+
+    Ok(())
+}

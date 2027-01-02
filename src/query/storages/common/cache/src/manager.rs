@@ -177,12 +177,15 @@ impl CacheManager {
     }
 
     pub fn new(store: Arc<dyn KindStore>, disk: Option<Arc<DiskCache>>) -> Self {
+        let pool_cap = store
+            .pool_stats()
+            .into_iter()
+            .find(|p| p.pool == Pool::Data && p.cap > 0)
+            .map_or_else(|| StorageChunkCache::default_capacity_for(0), |p| p.cap);
         Self::with_chunk_cache(
             store,
             disk,
-            Arc::new(StorageChunkCache::with_capacity(
-                StorageChunkCache::default_capacity_for(0),
-            )),
+            Arc::new(StorageChunkCache::with_capacity(pool_cap)),
         )
     }
 
@@ -191,6 +194,10 @@ impl CacheManager {
         disk: Option<Arc<DiskCache>>,
         chunk_cache: Arc<StorageChunkCache>,
     ) -> Self {
+        if let Ok(shared) = (store.clone() as Arc<dyn Any + Send + Sync>).downcast::<SharedStore>()
+        {
+            shared.link_chunk_cache(&chunk_cache);
+        }
         CacheManager {
             store,
             disk,
@@ -219,6 +226,16 @@ impl CacheManager {
     /// The compressed byte-range chunk cache managed by this [`CacheManager`].
     pub fn chunk_cache(&self) -> Arc<StorageChunkCache> {
         self.chunk_cache.clone()
+    }
+
+    /// Combined live bytes charged against the shared `pool:data` budget across decoded
+    /// `Pool::Data` entries and [`StorageChunkCache`] compressed chunks (including reader-held
+    /// evicted values). Returns `None` on the legacy backend.
+    pub fn shared_data_pool_live_bytes(&self) -> Option<usize> {
+        (self.store.clone() as Arc<dyn Any + Send + Sync>)
+            .downcast::<SharedStore>()
+            .ok()
+            .map(|shared| shared.data_pool_live_bytes())
     }
 
     fn flight<T: CachedItem>(&self, kind: CacheKind) -> Arc<SingleFlight<CacheRef<T>>> {

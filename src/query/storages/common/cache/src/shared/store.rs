@@ -13,12 +13,15 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use databend_common_exception::Result;
+use parking_lot::RwLockReadGuard;
 
 use super::pool::PoolStore;
 use super::pool::PoolStructure;
@@ -27,6 +30,7 @@ use crate::CacheKind;
 use crate::KindLimit;
 use crate::Pool;
 use crate::PoolCaps;
+use crate::StorageChunkCache;
 use crate::Unit;
 use crate::backend::InsertOutcome;
 use crate::backend::KindEvents;
@@ -38,6 +42,7 @@ use crate::backend::RejectReason;
 use crate::backend::ShrinkReport;
 use crate::backend::entry::Entry;
 use crate::backend::entry::KeyRef;
+use crate::chunk_cache::SharedDataPoolHandle;
 use crate::handle::cache_ref::Charge;
 use crate::handle::cache_ref::ErasedValue;
 use crate::handle::cache_ref::Reservation;
@@ -139,6 +144,10 @@ pub struct SharedStore {
     /// The limit of each kind at construction, by kind index: what `default_limit` restores.
     defaults: Box<[KindLimit]>,
     reclaims: ReclaimCounters,
+    /// Combined live byte budget for `Pool::Data` shared across decoded `Pool::Data` entries and
+    /// any attached [`StorageChunkCache`] compressed chunks (including reader-held evicted data).
+    data_pool_budget: Arc<Usage>,
+    chunk_cache: OnceLock<Weak<StorageChunkCache>>,
 }
 
 impl SharedStore {
@@ -166,6 +175,122 @@ impl SharedStore {
             kinds,
             defaults,
             reclaims: ReclaimCounters::default(),
+            data_pool_budget: Arc::new(Usage::default()),
+            chunk_cache: OnceLock::new(),
+        }
+    }
+
+    /// Links `chunk_cache` to `Pool::Data` using `Weak` handles on both sides (no `Arc` cycle)
+    /// so decoded `Pool::Data` values and compressed chunks share a single live byte cap.
+    pub(crate) fn link_chunk_cache(self: &Arc<Self>, chunk_cache: &Arc<StorageChunkCache>) {
+        let _ = self.chunk_cache.set(Arc::downgrade(chunk_cache));
+        chunk_cache.attach_shared_data_pool(SharedDataPoolHandle {
+            store: Arc::downgrade(self),
+        });
+    }
+
+    /// Combined live bytes charged against `Pool::Data` across both `SharedStore` and any linked
+    /// [`StorageChunkCache`] (including reader-held evicted entries and chunk slices).
+    pub fn data_pool_live_bytes(&self) -> usize {
+        self.data_pool_budget.resident()
+    }
+
+    pub(crate) fn admit_data_pool(&self) -> RwLockReadGuard<'_, ()> {
+        self.pool(Pool::Data).admitting()
+    }
+
+    /// Evicts one step across `Pool::Data` and any linked `StorageChunkCache`, targeting whichever
+    /// side currently holds more in-cache bytes first (and falling back to the sibling when the
+    /// larger side's entries are all pinned by active readers).
+    fn evict_data_pool_step(
+        &self,
+        pool: &PoolStore,
+        chunk_cache: Option<&StorageChunkCache>,
+        pool_start_shard: usize,
+        chunk_start_shard: usize,
+        target: usize,
+    ) -> bool {
+        let Some(chunk_cache) = chunk_cache else {
+            return self.evicted(
+                pool.evict_batch(pool_start_shard, target),
+                Evicted::Capacity,
+            ) > 0;
+        };
+        let (_, store_in_cache) = pool.in_cache();
+        let chunk_in_cache = chunk_cache.resident_bytes();
+        let evict_store = || {
+            self.evicted(
+                pool.evict_batch(pool_start_shard, target),
+                Evicted::Capacity,
+            ) > 0
+        };
+        let evict_chunks = || chunk_cache.evict_lru_for_budget(chunk_start_shard, target) > 0;
+        if store_in_cache >= chunk_in_cache {
+            if evict_store() {
+                return true;
+            }
+            evict_chunks()
+        } else {
+            if evict_chunks() {
+                return true;
+            }
+            evict_store()
+        }
+    }
+
+    fn evict_data_pool_until(
+        &self,
+        pool: &PoolStore,
+        chunk_cache: Option<&StorageChunkCache>,
+        cap: usize,
+    ) {
+        while let Some(excess) = self
+            .data_pool_budget
+            .resident()
+            .checked_sub(cap)
+            .filter(|e| *e > 0)
+        {
+            if !self.evict_data_pool_step(pool, chunk_cache, pool.next_cursor(), 0, excess) {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn reserve_for_chunk_cache(
+        &self,
+        chunk_cache: &StorageChunkCache,
+        start_shard: usize,
+        len: usize,
+    ) -> Option<Charge> {
+        let pool = self.pool(Pool::Data);
+        let pool_cap = pool.cap();
+        if pool_cap == 0 {
+            // Reachable while holding `admit_data_pool()` only in the startup `data_max_ratio == 0`
+            // unpinned-compressed fallback mode (`SharedStore`'s `Pool::Data` is off and admits 0
+            // decoded entries, while `chunk_cache` already bounded itself via `own_charge`).
+            // Track the allocation in `data_pool_budget` so a later runtime
+            // `set_cache_capacity('pool:data', cap)` accounts for any surviving chunks.
+            return Some(self.data_pool_budget.charge(len));
+        }
+        if len > pool_cap {
+            return None;
+        }
+        loop {
+            if let Some(charge) = self.data_pool_budget.try_charge(len, pool_cap) {
+                return Some(charge);
+            }
+            let excess = (self.data_pool_budget.resident() + len)
+                .saturating_sub(pool_cap)
+                .max(1);
+            if !self.evict_data_pool_step(
+                pool,
+                Some(chunk_cache),
+                pool.next_cursor(),
+                start_shard,
+                excess,
+            ) {
+                return None;
+            }
         }
     }
 
@@ -253,10 +378,31 @@ impl SharedStore {
     }
 
     /// Charges `bytes` to the pool, evicting from `shard` on as long as that frees room.
-    fn reserve_pool(&self, pool: &PoolStore, shard: usize, bytes: usize) -> Option<Charge> {
+    fn reserve_pool(
+        &self,
+        pool: &PoolStore,
+        shard: usize,
+        bytes: usize,
+    ) -> Option<(Charge, Option<Charge>)> {
+        if pool.pool() == Pool::Data {
+            let chunk_cache = self.chunk_cache.get().and_then(Weak::upgrade);
+            loop {
+                let cap = pool.cap();
+                if let Some(data_charge) = self.data_pool_budget.try_charge(bytes, cap) {
+                    let pool_charge = pool.usage().charge(bytes);
+                    return Some((pool_charge, Some(data_charge)));
+                }
+                let excess = (self.data_pool_budget.resident() + bytes)
+                    .saturating_sub(cap)
+                    .max(1);
+                if !self.evict_data_pool_step(pool, chunk_cache.as_deref(), shard, shard, excess) {
+                    return None;
+                }
+            }
+        }
         loop {
             if let Some(charge) = pool.usage().try_charge(bytes, pool.cap()) {
-                return Some(charge);
+                return Some((charge, None));
             }
             let excess = (pool.usage().resident() + bytes).saturating_sub(pool.cap());
             let victims = pool.evict_batch(shard, excess.max(1));
@@ -331,10 +477,11 @@ impl KindStore for SharedStore {
         let Some(kind_charge) = self.reserve_kind(kind, pool, shard, bytes) else {
             return self.reject(kind, RejectReason::KindLimit);
         };
-        let Some(pool_charge) = self.reserve_pool(pool, shard, bytes) else {
+        let Some((pool_charge, shared_data_charge)) = self.reserve_pool(pool, shard, bytes) else {
             return self.reject(kind, RejectReason::PoolFullPinned);
         };
-        let reservation = Reservation::new(pool_charge, kind_charge);
+        let reservation =
+            Reservation::with_shared_pool(pool_charge, kind_charge, shared_data_charge);
         let replaced = pool.insert(key, Entry { value, bytes });
         drop(replaced);
         InsertOutcome::Inserted(reservation)
@@ -376,6 +523,18 @@ impl KindStore for SharedStore {
         let store = self.pool(pool);
         let _resizing = store.resizing();
         store.set_cap(bytes);
+        if pool == Pool::Data {
+            let chunk_cache = self.chunk_cache.get().and_then(Weak::upgrade);
+            if let Some(cc) = chunk_cache.as_deref() {
+                cc.set_pool_capacity(bytes);
+            }
+            if bytes == 0 {
+                self.evicted(store.remove_all(), Evicted::Capacity);
+            } else {
+                self.evict_data_pool_until(store, chunk_cache.as_deref(), bytes);
+            }
+            return Ok(());
+        }
         if bytes == 0 {
             self.evicted(store.remove_all(), Evicted::Capacity);
         } else {

@@ -329,3 +329,109 @@ fn test_reader_held_evicted_chunks_pin_budget_and_fallback_to_query_mem_stat() {
     });
     drop(rt);
 }
+
+#[test]
+fn test_shared_data_pool_pinned_by_decoded_arrays_charges_overflow_to_query_mem_stat() {
+    use arrow::array::UInt8Array;
+    use databend_common_config::CacheConfig;
+    use databend_storages_common_cache::CacheManager;
+    use databend_storages_common_cache::CachedColumnArray;
+    use databend_storages_common_io::ReadSettings;
+
+    set_alloc_error_hook();
+    let dir = tempfile::TempDir::new().unwrap();
+    let op = Operator::new(Fs::default().root(dir.path().to_str().unwrap()))
+        .unwrap()
+        .finish();
+
+    let config = CacheConfig {
+        shared_memory_enabled: true,
+        data_max_ratio: 10,
+        ..CacheConfig::default()
+    };
+    // `max_server_memory_usage = 160 MiB` with `data_max_ratio = 10` => `pool:data = 16 MiB`.
+    let pool_cap = 16 * 1024 * 1024;
+    let unit_bytes = 1024 * 1024;
+    let manager = CacheManager::try_new(&config, &(160 << 20), "test_pool_pin", false).unwrap();
+    let array_cache = manager.cache::<column::Array>();
+    let chunk_cache = manager.chunk_cache();
+    let storage = DiskCachedStorage::with_caches(op.clone(), None, chunk_cache.clone());
+    let kind = CacheKind::of::<column::Data>();
+    let settings = ReadSettings::default();
+
+    // Pin 15 MiB of decoded column arrays (`15 * 1 MiB`) in `Pool::Data`.
+    let pinned_arrays: Vec<_> = (0..15usize)
+        .map(|i| {
+            let arr = Arc::new(UInt8Array::from(vec![i as u8; 16]));
+            let r = array_cache.put(
+                &format!("p_{i}"),
+                (CachedColumnArray::Arrow(arr), unit_bytes),
+            );
+            assert!(r.is_charged());
+            r
+        })
+        .collect();
+    assert_eq!(manager.shared_data_pool_live_bytes(), Some(15 * unit_bytes));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        op.write("shared_0.parquet", vec![0x11; unit_bytes])
+            .await
+            .unwrap();
+        op.write("shared_overflow.parquet", vec![0x22; unit_bytes])
+            .await
+            .unwrap();
+        let units = [(0_u32, 0..(unit_bytes as u64))];
+
+        // The remaining 1 MiB of `pool:data` admits `shared_0.parquet` into `StorageChunkCache`.
+        let held_chunk = storage
+            .read_units(
+                kind,
+                "shared_0.parquet",
+                &units,
+                CacheFill::ReadWrite,
+                &settings,
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunk_cache.live_bytes(), unit_bytes);
+        assert_eq!(manager.shared_data_pool_live_bytes(), Some(pool_cap));
+
+        // Now all 16 MiB (`15 MiB` decoded arrays + `1 MiB` chunk) are pinned: `shared_overflow`
+        // must bypass global cache admission and stay charged to `overflow_query`'s `MemStat`.
+        let overflow_query = MemStat::create("shared-pool-overflow-query".to_string());
+        overflow_query.set_limit(32 << 20, false);
+        let mut payload = ThreadTracker::new_tracking_payload();
+        payload.mem_stat = Some(overflow_query.clone());
+        let read_fut = {
+            let _tracking = ThreadTracker::tracking(payload);
+            ThreadTracker::tracking_future(storage.read_units(
+                kind,
+                "shared_overflow.parquet",
+                &units,
+                CacheFill::ReadWrite,
+                &settings,
+            ))
+        };
+        let overflow_res = read_fut.await.unwrap();
+        let _ = databend_common_base::runtime::MemStatBuffer::flush_current::<false>(0);
+        assert!(overflow_res.cached.is_empty());
+        assert_eq!(overflow_res.unit(0).unwrap().len(), unit_bytes);
+        assert_eq!(manager.shared_data_pool_live_bytes(), Some(pool_cap));
+        assert!(overflow_query.get_memory_usage() >= unit_bytes);
+        drop(overflow_res);
+        drop(held_chunk);
+        drop(pinned_arrays);
+        assert_eq!(
+            manager.shared_data_pool_live_bytes(),
+            Some(15 * unit_bytes + chunk_cache.resident_bytes())
+        );
+        manager.set_cache_capacity("pool:data", 0).unwrap();
+        assert_eq!(manager.shared_data_pool_live_bytes(), Some(0));
+    });
+    drop(rt);
+}
