@@ -221,6 +221,53 @@ SELECT id, name, bonus, tier FROM t_copy_evo ORDER BY id;
 
 # Cleanup
 statement ok
+USE CATALOG default;
+
+statement ok
+CREATE OR REPLACE STAGE stg_dedup_a;
+
+statement ok
+CREATE OR REPLACE STAGE stg_dedup_b;
+
+statement ok
+COPY INTO @stg_dedup_a/shared_dir/
+FROM (SELECT 10::INT AS id)
+FILE_FORMAT = (TYPE = PARQUET) SINGLE = TRUE;
+
+statement ok
+COPY INTO @stg_dedup_b/shared_dir/
+FROM (SELECT 20::INT AS id)
+FILE_FORMAT = (TYPE = PARQUET) SINGLE = TRUE;
+
+statement ok
+USE CATALOG ctl_phase2_suite;
+
+statement ok
+USE db_phase2_suite;
+
+statement ok
+CREATE TABLE t_full_path_dedup (id INT)
+PROPERTIES ('format-version' = '3', 'copy_dedup_full_path' = 'true');
+
+statement ok
+COPY INTO t_full_path_dedup FROM @stg_dedup_a/shared_dir/ FILE_FORMAT = (TYPE = PARQUET);
+
+statement ok
+COPY INTO t_full_path_dedup FROM @stg_dedup_b/shared_dir/ FILE_FORMAT = (TYPE = PARQUET);
+
+statement ok
+COPY INTO t_full_path_dedup FROM @stg_dedup_a/shared_dir/ FILE_FORMAT = (TYPE = PARQUET);
+
+query I
+SELECT id FROM t_full_path_dedup ORDER BY id;
+----
+10
+20
+
+statement ok
+DROP TABLE t_full_path_dedup;
+
+statement ok
 DROP TABLE t_copy_evo;
 
 statement ok
@@ -231,6 +278,12 @@ DROP DATABASE db_phase2_suite;
 
 statement ok
 USE CATALOG default;
+
+statement ok
+DROP STAGE stg_dedup_a;
+
+statement ok
+DROP STAGE stg_dedup_b;
 
 statement ok
 DROP STAGE stg_ice_phase2;

@@ -75,6 +75,7 @@ use crate::IcebergTable;
 use crate::meta::lineage::resolve_create_format_version;
 use crate::meta::schema::build_table_creation_option;
 use crate::meta::schema::convert_table_schema;
+use crate::table::PROP_COPY_EPOCH;
 use crate::write::rolling_writer::build_parquet_writer_properties;
 use crate::write::snapshot_commit::stage_fresh_snapshot_for_ctas;
 
@@ -557,6 +558,92 @@ pub(crate) async fn stage_iceberg_ctas(
     }
 }
 
+fn min_field_id_in_type(ty: &IcebergType) -> Option<i32> {
+    match ty {
+        IcebergType::Primitive(_) => None,
+        IcebergType::Struct(st) => st
+            .fields()
+            .iter()
+            .map(|f| {
+                min_field_id_in_type(&f.field_type).map_or(f.id, |nested_min| f.id.min(nested_min))
+            })
+            .min(),
+        IcebergType::List(list) => Some(
+            min_field_id_in_type(&list.element_field.field_type)
+                .map_or(list.element_field.id, |m| list.element_field.id.min(m)),
+        ),
+        IcebergType::Map(map) => {
+            let k_min = min_field_id_in_type(&map.key_field.field_type)
+                .map_or(map.key_field.id, |m| map.key_field.id.min(m));
+            let v_min = min_field_id_in_type(&map.value_field.field_type)
+                .map_or(map.value_field.id, |m| map.value_field.id.min(m));
+            Some(k_min.min(v_min))
+        }
+    }
+}
+
+fn verify_replace_definition_ids_free(
+    target_meta: &iceberg::spec::TableMetadata,
+    latest_meta: &iceberg::spec::TableMetadata,
+    table_label: &str,
+) -> Result<()> {
+    let latest_max_schema_id = latest_meta
+        .schemas_iter()
+        .map(|s| s.schema_id())
+        .max()
+        .unwrap_or(0);
+    if target_meta.current_schema_id() <= latest_max_schema_id {
+        return Err(ErrorCode::Internal(format!(
+            "Iceberg table '{table_label}' schema changed concurrently during CREATE OR REPLACE"
+        )));
+    }
+    if let Some(min_col_id) = min_field_id_in_type(&IcebergType::Struct(
+        target_meta.current_schema().as_struct().clone(),
+    )) && min_col_id <= latest_meta.last_column_id()
+    {
+        return Err(ErrorCode::Internal(format!(
+            "Iceberg table '{table_label}' column IDs advanced concurrently during CREATE OR REPLACE"
+        )));
+    }
+
+    let latest_max_spec_id = latest_meta
+        .partition_specs_iter()
+        .map(|s| s.spec_id())
+        .max()
+        .unwrap_or(0);
+    if target_meta.default_partition_spec_id() <= latest_max_spec_id {
+        return Err(ErrorCode::Internal(format!(
+            "Iceberg table '{table_label}' partition spec changed concurrently during CREATE OR REPLACE"
+        )));
+    }
+    if let Some(min_part_id) = target_meta
+        .default_partition_spec()
+        .fields()
+        .iter()
+        .map(|f| f.field_id)
+        .min()
+        && min_part_id <= latest_meta.last_partition_id()
+    {
+        return Err(ErrorCode::Internal(format!(
+            "Iceberg table '{table_label}' partition field IDs advanced concurrently during CREATE OR REPLACE"
+        )));
+    }
+
+    if !target_meta.default_sort_order().is_unsorted() {
+        let latest_max_order_id = latest_meta
+            .sort_orders_iter()
+            .map(|o| o.order_id)
+            .max()
+            .unwrap_or(0);
+        if target_meta.default_sort_order_id() <= latest_max_order_id {
+            return Err(ErrorCode::Internal(format!(
+                "Iceberg table '{table_label}' sort order changed concurrently during CREATE OR REPLACE"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Atomically publishes a staged CTAS table or replaces an existing table upon `SELECT` success.
 pub(crate) async fn commit_staged_ctas(
     staged_table: &iceberg::table::Table,
@@ -574,6 +661,7 @@ pub(crate) async fn commit_staged_ctas(
             let meta = staged_table.metadata();
             let snapshot_opt = stage_fresh_snapshot_for_ctas(
                 staged_table,
+                None,
                 data_files,
                 Operation::Append,
                 false,
@@ -613,6 +701,7 @@ pub(crate) async fn commit_staged_ctas(
 
             let snapshot_opt = stage_fresh_snapshot_for_ctas(
                 staged_table,
+                None,
                 data_files,
                 Operation::Append,
                 false,
@@ -656,17 +745,24 @@ pub(crate) async fn commit_staged_ctas(
         } => {
             let db_name = staged_table.identifier().namespace().to_url_string();
             let tbl_name = staged_table.identifier().name();
+            let table_label = format!("{db_name}.{tbl_name}");
             let latest_existing =
                 IcebergTable::load_iceberg_table(catalog, &db_name, tbl_name).await?;
             if latest_existing.metadata().uuid() != staged_table.metadata().uuid() {
                 return Err(ErrorCode::Internal(format!(
-                    "Iceberg table '{db_name}.{tbl_name}' was dropped and recreated concurrently during CREATE OR REPLACE"
+                    "Iceberg table '{table_label}' was dropped and recreated concurrently during CREATE OR REPLACE"
                 )));
             }
 
             let target_meta = staged_table.metadata();
+            verify_replace_definition_ids_free(
+                target_meta,
+                latest_existing.metadata(),
+                &table_label,
+            )?;
             let snapshot_opt = stage_fresh_snapshot_for_ctas(
                 staged_table,
+                Some(latest_existing.metadata()),
                 data_files,
                 Operation::Overwrite,
                 base_snapshot_id.is_some()
@@ -677,6 +773,10 @@ pub(crate) async fn commit_staged_ctas(
 
             let mut target_props = target_meta.properties().clone();
             target_props.remove("format-version");
+            target_props.insert(
+                PROP_COPY_EPOCH.to_string(),
+                uuid::Uuid::new_v4().to_string(),
+            );
             let removals: Vec<String> = previous_property_keys
                 .into_iter()
                 .chain(latest_existing.metadata().properties().keys().cloned())
@@ -698,13 +798,29 @@ pub(crate) async fn commit_staged_ctas(
                 snapshot_opt,
             );
 
+            let latest_meta = latest_existing.metadata();
             let requirements = vec![
                 TableRequirement::UuidMatch {
-                    uuid: latest_existing.metadata().uuid(),
+                    uuid: latest_meta.uuid(),
                 },
                 TableRequirement::RefSnapshotIdMatch {
                     r#ref: MAIN_BRANCH.to_string(),
-                    snapshot_id: latest_existing.metadata().current_snapshot_id(),
+                    snapshot_id: latest_meta.current_snapshot_id(),
+                },
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: latest_meta.current_schema_id(),
+                },
+                TableRequirement::DefaultSpecIdMatch {
+                    default_spec_id: latest_meta.default_partition_spec_id(),
+                },
+                TableRequirement::DefaultSortOrderIdMatch {
+                    default_sort_order_id: latest_meta.default_sort_order_id(),
+                },
+                TableRequirement::LastAssignedFieldIdMatch {
+                    last_assigned_field_id: latest_meta.last_column_id(),
+                },
+                TableRequirement::LastAssignedPartitionIdMatch {
+                    last_assigned_partition_id: latest_meta.last_partition_id(),
                 },
             ];
             let committed = committer
@@ -825,5 +941,9 @@ mod tests {
             classify_staged_rest_presence(meta.uuid(), Some(&other_tbl)),
             StagedRestPresence::ConcurrentForeignTable
         );
+
+        // Concurrent schema/column advancement colliding with `meta`'s shifted IDs fails closed.
+        assert!(verify_replace_definition_ids_free(&meta, other_tbl.metadata(), "db.t").is_ok());
+        assert!(verify_replace_definition_ids_free(&meta, &meta, "db.t").is_err());
     }
 }

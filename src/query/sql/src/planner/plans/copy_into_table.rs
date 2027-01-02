@@ -205,6 +205,11 @@ impl CopyIntoTablePlan {
             start.elapsed()
         ));
 
+        if self.dedup_full_path {
+            let prefix = get_path_prefix(&operator);
+            self.path_prefix = Some(prefix);
+        }
+
         let is_iceberg_catalog = self.catalog_info.catalog_type()
             == databend_common_meta_app::schema::CatalogType::Iceberg;
         let (need_copy_file_infos, duplicated) = if options.force {
@@ -227,10 +232,6 @@ impl CopyIntoTablePlan {
             ctx.set_status_info("[COPY-PLANNER] Filtering out already copied files");
 
             let filter_start = Instant::now();
-            if self.dedup_full_path {
-                let prefix = get_path_prefix(&operator);
-                self.path_prefix = Some(prefix);
-            };
             let FilteredCopyFiles {
                 files_to_copy,
                 duplicated_files,

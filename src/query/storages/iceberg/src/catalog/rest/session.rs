@@ -145,7 +145,11 @@ impl ResolvedRestConfig {
     }
 
     pub fn namespace_url(&self, ns: &NamespaceIdent) -> String {
-        format!("{}/namespaces/{}", self.v1_base(), ns.to_url_string())
+        format!(
+            "{}/namespaces/{}",
+            self.v1_base(),
+            encode_namespace_path_segment(ns)
+        )
     }
 
     pub fn namespace_properties_url(&self, ns: &NamespaceIdent) -> String {
@@ -164,13 +168,41 @@ impl ResolvedRestConfig {
         format!(
             "{}/tables/{}",
             self.namespace_url(ident.namespace()),
-            ident.name()
+            encode_url_path_segment(ident.name())
         )
     }
 
     pub fn rename_table_url(&self) -> String {
         format!("{}/tables/rename", self.v1_base())
     }
+}
+
+/// Percent-encodes a single Iceberg REST URL path segment according to RFC 3986 unreserved rules
+/// so quoted identifiers containing `#`, `?`, `/`, `%`, spaces, or non-ASCII bytes cannot alter
+/// request routing or address a sibling table.
+pub(crate) fn encode_url_path_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+/// Encodes a single- or multi-level [`NamespaceIdent`] per the Apache Iceberg REST OpenAPI spec
+/// (each namespace level RFC-3986 percent-encoded, joined by `%1F` ASCII unit-separator).
+pub(crate) fn encode_namespace_path_segment(ns: &NamespaceIdent) -> String {
+    ns.as_ref()
+        .iter()
+        .map(|part| encode_url_path_segment(part))
+        .collect::<Vec<_>>()
+        .join("%1F")
 }
 
 /// Returns `true` when `uri` targets a Databricks Unity Catalog Iceberg REST endpoint.
@@ -716,5 +748,40 @@ mod tests {
         assert_eq!(data_calls.load(Ordering::SeqCst), 4);
 
         server.abort();
+    }
+
+    #[test]
+    fn test_table_url_percent_encodes_reserved_and_unicode_segments() {
+        let cfg = ResolvedRestConfig {
+            uri: "https://example.com/api/iceberg".to_string(),
+            prefix: Some("catalogs/prod".to_string()),
+            merged_props: HashMap::new(),
+            headers: reqwest::header::HeaderMap::new(),
+            table_delegation_headers: reqwest::header::HeaderMap::new(),
+        };
+        let ns = NamespaceIdent::new("sales#2027".to_string());
+        let ident_hash = TableIdent::new(ns.clone(), "orders#archive".to_string());
+        let ident_query = TableIdent::new(ns.clone(), "orders?v=2&x=100%/day 1".to_string());
+        let ident_unicode = TableIdent::new(ns, "订单_表".to_string());
+
+        assert_eq!(
+            cfg.table_url(&ident_hash),
+            "https://example.com/api/iceberg/v1/catalogs/prod/namespaces/sales%232027/tables/orders%23archive"
+        );
+        assert_eq!(
+            cfg.table_url(&ident_query),
+            "https://example.com/api/iceberg/v1/catalogs/prod/namespaces/sales%232027/tables/orders%3Fv%3D2%26x%3D100%25%2Fday%201"
+        );
+        assert_eq!(
+            cfg.table_url(&ident_unicode),
+            "https://example.com/api/iceberg/v1/catalogs/prod/namespaces/sales%232027/tables/%E8%AE%A2%E5%8D%95_%E8%A1%A8"
+        );
+        assert_ne!(
+            cfg.table_url(&ident_hash),
+            cfg.table_url(&TableIdent::new(
+                NamespaceIdent::new("sales#2027".to_string()),
+                "orders".to_string(),
+            ))
+        );
     }
 }

@@ -31,6 +31,7 @@ pub const TEMP_TBL_ID_END: u64 = TEMP_TBL_ID_BEGIN + 10000;
 
 pub use databend_common_meta_app::schema::EXT_TBL_ID_BIT;
 pub use databend_common_meta_app::schema::external_table_id;
+pub use databend_common_meta_app::schema::external_table_id_with_epoch;
 pub use databend_common_meta_app::schema::is_external_table_id;
 
 pub fn is_temp_table_id(id: u64) -> bool {

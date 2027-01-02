@@ -455,6 +455,7 @@ impl Processor for IcebergRowDeltaSink {
 
             type CachedDeletes = (
                 Option<i64>,
+                Option<i64>,
                 Vec<(i32, iceberg::spec::DataFile)>,
                 HashSet<SupersededDvKey>,
             );
@@ -485,12 +486,18 @@ impl Processor for IcebergRowDeltaSink {
                         {
                             (None, Vec::new(), HashSet::new())
                         } else {
+                            let is_v3 =
+                                latest_table.metadata().format_version() >= FormatVersion::V3;
+                            let expected_seq_key =
+                                is_v3.then(|| latest_table.metadata().next_sequence_number());
                             let mut guard = cached_deletes.lock().await;
-                            if let Some((prealloc, dels, dvs)) = guard.as_ref() {
-                                (*prealloc, dels.clone(), dvs.clone())
-                            } else if latest_table.metadata().format_version() >= FormatVersion::V3
+                            if let Some((cached_seq, prealloc, dels, dvs)) = guard.as_ref()
+                                && *cached_seq == expected_seq_key
                             {
+                                (*prealloc, dels.clone(), dvs.clone())
+                            } else if is_v3 {
                                 let next_id = allocate_next_snapshot_id(latest_table.metadata());
+                                let next_seq = latest_table.metadata().next_sequence_number();
                                 let PreparedDeletionVectors {
                                     added_delete_files,
                                     superseded_dvs,
@@ -498,12 +505,13 @@ impl Processor for IcebergRowDeltaSink {
                                     &latest_table,
                                     current_snap_id,
                                     next_id,
-                                    latest_table.metadata().next_sequence_number(),
+                                    next_seq,
                                     target_files.as_slice(),
                                     all_deletes,
                                 )
                                 .await?;
                                 *guard = Some((
+                                    Some(next_seq),
                                     Some(next_id),
                                     added_delete_files.clone(),
                                     superseded_dvs.clone(),
@@ -517,7 +525,7 @@ impl Processor for IcebergRowDeltaSink {
                                     all_deletes,
                                 )
                                 .await?;
-                                *guard = Some((None, files.clone(), HashSet::new()));
+                                *guard = Some((None, None, files.clone(), HashSet::new()));
                                 (None, files, HashSet::new())
                             }
                         };

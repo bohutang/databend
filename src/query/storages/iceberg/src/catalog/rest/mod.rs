@@ -191,7 +191,7 @@ impl Catalog for NormalizingRestCatalog {
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
         let mut seen_tokens = HashSet::new();
-        let parent_param = parent.map(NamespaceIdent::to_url_string);
+        let parent_param = parent.map(|ns| ns.as_ref().join("\u{1f}"));
 
         loop {
             let pt = page_token.clone();
@@ -720,6 +720,8 @@ mod tests {
                         r#"{"identifiers":[{"namespace":["db"],"name":"t3"}]}"#.to_string()
                     } else if line.starts_with("GET /v1/uc/namespaces/db/tables") {
                         r#"{"identifiers":[{"namespace":["db"],"name":"t1"},{"namespace":["db"],"name":"t2"}],"next-page-token":"p2"}"#.to_string()
+                    } else if line.starts_with("GET /v1/uc/namespaces?parent=a%25b%1Fc%23d ") {
+                        r#"{"namespaces":[["a%b","c#d","leaf"]]}"#.to_string()
                     } else {
                         "{}".to_string()
                     };
@@ -742,6 +744,11 @@ mod tests {
             .unwrap();
         let names: Vec<&str> = tables.iter().map(TableIdent::name).collect();
         assert_eq!(names, vec!["t1", "t2", "t3"]);
+        let parent = NamespaceIdent::from_strs(["a%b", "c#d"]).unwrap();
+        let child_ns = ctl.list_namespaces(Some(&parent)).await.unwrap();
+        assert_eq!(child_ns, vec![
+            NamespaceIdent::from_strs(["a%b", "c#d", "leaf"]).unwrap()
+        ]);
         server.abort();
     }
 }

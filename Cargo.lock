@@ -4148,6 +4148,7 @@ dependencies = [
  "databend-common-exception",
  "databend-common-expression",
  "databend-common-functions",
+ "databend-common-meta-api",
  "databend-common-meta-app",
  "databend-common-pipeline",
  "databend-common-pipeline-transforms",

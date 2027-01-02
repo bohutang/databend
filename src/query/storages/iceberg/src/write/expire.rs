@@ -92,8 +92,16 @@ pub(crate) fn plan_snapshot_expiration(
     metadata: &TableMetadata,
     now_ms: i64,
 ) -> Result<SnapshotExpirationPlan> {
-    ensure_gc_enabled(metadata.properties())?;
-    let default_max_age_ms = match metadata.properties().get(PROP_MAX_SNAPSHOT_AGE_MS) {
+    plan_snapshot_expiration_with_properties(metadata, metadata.properties(), now_ms)
+}
+
+pub(crate) fn plan_snapshot_expiration_with_properties(
+    metadata: &TableMetadata,
+    properties: &std::collections::HashMap<String, String>,
+    now_ms: i64,
+) -> Result<SnapshotExpirationPlan> {
+    ensure_gc_enabled(properties)?;
+    let default_max_age_ms = match properties.get(PROP_MAX_SNAPSHOT_AGE_MS) {
         Some(raw) => {
             let parsed = raw.trim().parse::<i64>().map_err(|e| {
                 ErrorCode::TableOptionInvalid(format!(
@@ -110,7 +118,7 @@ pub(crate) fn plan_snapshot_expiration(
         None => DEFAULT_MAX_SNAPSHOT_AGE_MS,
     };
 
-    let default_min_keep = match metadata.properties().get(PROP_MIN_SNAPSHOTS_TO_KEEP) {
+    let default_min_keep = match properties.get(PROP_MIN_SNAPSHOTS_TO_KEEP) {
         Some(raw) => {
             let parsed = raw.trim().parse::<usize>().map_err(|e| {
                 ErrorCode::TableOptionInvalid(format!(
@@ -412,10 +420,38 @@ impl IcebergTable {
                     });
                 }
 
-                // Guard every known branch/tag reference (not only `main`) so concurrent branch
-                // advancement triggers a CAS retry instead of losing newly referenced files.
-                let mut requirements = Vec::with_capacity(1 + plan.expected_ref_heads.len());
+                // Re-probe latest metadata after manifest I/O so concurrent property-only updates
+                // (e.g. `gc.enabled = false` or retention extensions on REST catalogs) trigger an
+                // immediate replan before submitting `RemoveSnapshots`.
+                let pre_commit =
+                    Self::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
+                if pre_commit.metadata().uuid() != bound_uuid {
+                    return Err(ErrorCode::UnknownTable(format!(
+                        "Iceberg table '{db_name}.{table_name}' was dropped and recreated concurrently"
+                    )));
+                }
+                if pre_commit.metadata().properties() != meta.properties()
+                    || pre_commit.metadata().last_updated_ms() != meta.last_updated_ms()
+                {
+                    continue;
+                }
+
+                // Guard every known branch/tag reference (not only `main`) plus table definition
+                // counters so concurrent branch or schema advancement triggers a CAS retry.
+                let mut requirements = Vec::with_capacity(5 + plan.expected_ref_heads.len());
                 requirements.push(TableRequirement::UuidMatch { uuid: meta.uuid() });
+                requirements.push(TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: meta.current_schema_id(),
+                });
+                requirements.push(TableRequirement::DefaultSpecIdMatch {
+                    default_spec_id: meta.default_partition_spec_id(),
+                });
+                requirements.push(TableRequirement::LastAssignedFieldIdMatch {
+                    last_assigned_field_id: meta.last_column_id(),
+                });
+                requirements.push(TableRequirement::LastAssignedPartitionIdMatch {
+                    last_assigned_partition_id: meta.last_partition_id(),
+                });
                 for (ref_name, snapshot_id) in plan.expected_ref_heads {
                     requirements.push(TableRequirement::RefSnapshotIdMatch {
                         r#ref: ref_name,
@@ -428,6 +464,39 @@ impl IcebergTable {
                     .await
                 {
                     Ok(committed) => {
+                        if !orphan_paths.is_empty() {
+                            // Revalidate GC and retention properties on authoritative post-commit
+                            // metadata before performing any physical object-storage deletions.
+                            match plan_snapshot_expiration_with_properties(
+                                latest.metadata(),
+                                committed.metadata().properties(),
+                                now_ms,
+                            ) {
+                                Err(_) => {
+                                    // `gc.enabled` was concurrently disabled (or invalidated):
+                                    // abort physical file deletion to fail closed.
+                                    orphan_paths.clear();
+                                }
+                                Ok(post_policy_plan) => {
+                                    let newly_protected_old: HashSet<i64> = post_policy_plan
+                                        .retained_snapshot_ids
+                                        .difference(&plan.retained_snapshot_ids)
+                                        .copied()
+                                        .collect();
+                                    if !newly_protected_old.is_empty() {
+                                        let protected_paths =
+                                            collect_referenced_files_for_snapshots(
+                                                &latest,
+                                                &newly_protected_old,
+                                                false,
+                                                true,
+                                            )
+                                            .await?;
+                                        orphan_paths.retain(|p| !protected_paths.contains(p));
+                                    }
+                                }
+                            }
+                        }
                         if !orphan_paths.is_empty() {
                             // Also protect any brand-new snapshots introduced on newly created
                             // references in the authoritative post-commit metadata.
@@ -616,5 +685,14 @@ mod tests {
         ]));
         let gc_err = plan_snapshot_expiration(&gc_disabled, 10_000).unwrap_err();
         assert!(gc_err.message().contains("gc.enabled"));
+
+        // Post-commit policy revalidation detects concurrent `min-snapshots-to-keep` extensions.
+        let extended_props = HashMap::from([
+            (PROP_MAX_SNAPSHOT_AGE_MS.to_string(), "0".to_string()),
+            (PROP_MIN_SNAPSHOTS_TO_KEEP.to_string(), "4".to_string()),
+        ]);
+        let post_plan =
+            plan_snapshot_expiration_with_properties(&meta, &extended_props, 10_000).unwrap();
+        assert!(post_plan.retained_snapshot_ids.contains(&1));
     }
 }

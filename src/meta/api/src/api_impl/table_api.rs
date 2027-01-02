@@ -2404,20 +2404,77 @@ where
         Ok(ListTableCopiedFileReply { file_info })
     }
 
-    /// Upserts `TableCopiedFileNameIdent` entries in `DEFAULT_MGET_SIZE` chunks using the same
-    /// key space, TTL, and `DuplicatedUpsertFiles` CAS semantics as `update_multi_table_meta`.
-    /// Returns the written `(key, seq)` pairs so external-catalog callers can roll them back if a
-    /// subsequent external snapshot commit fails.
-    async fn upsert_table_copied_file_info(
+    /// Reserves short-TTL pending keys (`__fd_table_copied_files_pending/<table_id>/<file>`) in
+    /// `DEFAULT_MGET_SIZE` chunks without writing `TableCopiedFileNameIdent` yet, ensuring
+    /// uncommitted files are never visible to `get_table_copied_file_info`, `copy_history`, or
+    /// duplicate-file purging while still serializing concurrent `FORCE = FALSE` writers.
+    async fn reserve_table_copied_file_info(
+        &self,
+        table_id: u64,
+        files: &[String],
+        lease_ttl: std::time::Duration,
+    ) -> Result<Vec<(String, Option<u64>)>, KVAppError> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted_files: Vec<&String> = files.iter().collect();
+        sorted_files.sort_unstable();
+        sorted_files.dedup();
+        let mut reserved = Vec::with_capacity(sorted_files.len());
+
+        for chunk in sorted_files.chunks(DEFAULT_MGET_SIZE) {
+            let mut txn = TxnRequest::default();
+            for file_name in chunk {
+                let committed_key = TableCopiedFileNameIdent {
+                    table_id,
+                    file: (*file_name).clone(),
+                };
+                let pending_key =
+                    format!("__fd_table_copied_files_pending/{table_id}/{}", file_name);
+                txn.condition.push(txn_cond_eq_seq(&committed_key, 0));
+                txn.condition
+                    .push(databend_meta_client::types::TxnCondition::eq_seq(
+                        pending_key.clone(),
+                        0,
+                    ));
+                txn.if_then
+                    .push(TxnOp::put_with_ttl(pending_key, vec![1], Some(lease_ttl)));
+            }
+            let (succ, responses) = match send_txn(self, txn).await {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = self.release_table_copied_file_reservations(&reserved).await;
+                    return Err(KVAppError::MetaError(err));
+                }
+            };
+            if !succ {
+                let _ = self.release_table_copied_file_reservations(&reserved).await;
+                return Err(KVAppError::AppError(AppError::from(
+                    DuplicatedUpsertFiles::new(vec![table_id], "reserve_table_copied_file_info"),
+                )));
+            }
+            for resp in responses {
+                if let Some(Response::Put(put)) = resp.response {
+                    let seq = put.current.as_ref().map(|v| v.seq);
+                    reserved.push((put.key, seq));
+                }
+            }
+        }
+        Ok(reserved)
+    }
+
+    /// Atomically publishes committed `TableCopiedFileNameIdent` entries and deletes their pending
+    /// reservation keys after an external-catalog snapshot commit has succeeded.
+    async fn finalize_table_copied_file_info(
         &self,
         table_id: u64,
         req: UpsertTableCopiedFileReq,
-    ) -> Result<Vec<(String, Option<u64>)>, KVAppError> {
-        if req.file_info.is_empty() {
-            return Ok(Vec::new());
-        }
+        reserved: &[(String, Option<u64>)],
+    ) -> Result<(), KVAppError> {
+        let reserved_by_key: HashMap<&str, Option<u64>> =
+            reserved.iter().map(|(k, s)| (k.as_str(), *s)).collect();
+        let mut handled_pending = HashSet::with_capacity(reserved.len());
         let entries: Vec<(String, _)> = req.file_info.into_iter().collect();
-        let mut written = Vec::with_capacity(entries.len());
 
         for chunk in entries.chunks(DEFAULT_MGET_SIZE) {
             let mut txn = TxnRequest::default();
@@ -2426,34 +2483,33 @@ where
                     table_id,
                     file: file_name.clone(),
                 };
-                if req.insert_if_not_exists {
-                    txn.condition.push(txn_cond_eq_seq(&key, 0));
-                }
                 txn.if_then
                     .push(txn_put_pb_with_ttl(&key, file_info, req.ttl));
-            }
-            let (succ, responses) = send_txn(self, txn).await?;
-            if !succ {
-                let _ = self.rollback_table_copied_file_info(&written).await;
-                return Err(KVAppError::AppError(AppError::from(
-                    DuplicatedUpsertFiles::new(vec![table_id], "upsert_table_copied_file_info"),
-                )));
-            }
-            for resp in responses {
-                if let Some(Response::Put(put)) = resp.response {
-                    let seq = put.current.as_ref().map(|v| v.seq);
-                    written.push((put.key, seq));
+                let pending_key = format!("__fd_table_copied_files_pending/{table_id}/{file_name}");
+                if let Some(&seq) = reserved_by_key.get(pending_key.as_str()) {
+                    handled_pending.insert(pending_key.clone());
+                    txn.if_then.push(TxnOp::delete_exact(pending_key, seq));
                 }
             }
+            let _ = send_txn(self, txn).await?;
         }
-        Ok(written)
+
+        let leftover: Vec<(String, Option<u64>)> = reserved
+            .iter()
+            .filter(|(k, _)| !handled_pending.contains(k))
+            .cloned()
+            .collect();
+        if !leftover.is_empty() {
+            let _ = self.release_table_copied_file_reservations(&leftover).await;
+        }
+        Ok(())
     }
 
-    async fn rollback_table_copied_file_info(
+    async fn release_table_copied_file_reservations(
         &self,
-        written: &[(String, Option<u64>)],
+        reserved: &[(String, Option<u64>)],
     ) -> Result<(), MetaError> {
-        for chunk in written.chunks(DEFAULT_MGET_SIZE) {
+        for chunk in reserved.chunks(DEFAULT_MGET_SIZE) {
             let txn = TxnRequest::new(
                 vec![],
                 chunk

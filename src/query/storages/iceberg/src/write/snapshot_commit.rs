@@ -56,6 +56,7 @@ use crate::meta::lineage::resolve_manifest_entries_lineage;
 use crate::meta::manifest_io::CompatManifestWriter;
 use crate::meta::manifest_io::load_manifest_cached;
 use crate::meta::manifest_io::load_manifest_list_with_io;
+use crate::table::PROP_COPY_EPOCH;
 
 const META_ROOT_PATH: &str = "metadata";
 
@@ -446,6 +447,7 @@ async fn write_manifest_list_and_commit(
     summary: Summary,
     manifests: Vec<ManifestFile>,
     requirements: Vec<TableRequirement>,
+    extra_updates: Vec<TableUpdate>,
 ) -> Result<iceberg::table::Table> {
     let metadata = table.metadata();
     let commit_uuid = Uuid::new_v4();
@@ -498,7 +500,7 @@ async fn write_manifest_list_and_commit(
         snapshot_builder.build()
     };
 
-    let mut updates = Vec::with_capacity(3);
+    let mut updates = Vec::with_capacity(3 + extra_updates.len());
     if upgrade_to_v2 {
         updates.push(TableUpdate::UpgradeFormatVersion {
             format_version: FormatVersion::V2,
@@ -511,6 +513,7 @@ async fn write_manifest_list_and_commit(
         ref_name: MAIN_BRANCH.to_string(),
         reference: SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None)),
     });
+    updates.extend(extra_updates);
 
     let table_uuid = metadata.uuid();
     let committed = committer
@@ -555,8 +558,16 @@ pub(crate) async fn commit_replace_all(
         }
     }
 
+    let next_copy_epoch_update = TableUpdate::SetProperties {
+        updates: HashMap::from([(PROP_COPY_EPOCH.to_string(), Uuid::new_v4().to_string())]),
+    };
+
     if deleted_groups.is_empty() && added_data_files.is_empty() {
-        return Ok((0, table));
+        let requirements = replace_all_requirements(&metadata);
+        let committed = committer
+            .commit_updates(&table, requirements, vec![next_copy_epoch_update])
+            .await?;
+        return Ok((0, committed));
     }
 
     let snapshot_id = allocate_next_snapshot_id(&metadata);
@@ -641,6 +652,7 @@ pub(crate) async fn commit_replace_all(
         summary,
         manifests,
         requirements,
+        vec![next_copy_epoch_update],
     )
     .await?;
 
@@ -650,8 +662,13 @@ pub(crate) async fn commit_replace_all(
 /// Writes an initial or full-replacement Iceberg `Snapshot` (manifest + manifest list) against
 /// `table`'s target schema, default partition spec, and format version without committing yet,
 /// used by atomic staged `CREATE [OR REPLACE] TABLE ... AS SELECT` commits.
+///
+/// When replacing an existing table (`counter_base = Some(latest_existing)`), snapshot ID,
+/// sequence number, and v3 `first_row_id` are allocated from `counter_base` so concurrent writes
+/// that landed while `SELECT` executed never observe non-increasing sequence numbers or row IDs.
 pub(crate) async fn stage_fresh_snapshot_for_ctas(
     table: &iceberg::table::Table,
+    counter_base: Option<&TableMetadata>,
     added_data_files: Vec<DataFile>,
     operation: Operation,
     allow_empty_snapshot: bool,
@@ -661,7 +678,8 @@ pub(crate) async fn stage_fresh_snapshot_for_ctas(
         return Ok(None);
     }
     let metadata = table.metadata();
-    let snapshot_id = allocate_next_snapshot_id(metadata);
+    let counter_meta = counter_base.unwrap_or(metadata);
+    let snapshot_id = allocate_next_snapshot_id(counter_meta);
     let commit_uuid = Uuid::new_v4();
     let format_version = metadata.format_version();
     let default_spec = metadata.default_partition_spec().clone();
@@ -699,8 +717,11 @@ pub(crate) async fn stage_fresh_snapshot_for_ctas(
         commit_uuid,
         DataFileFormat::Avro
     );
-    let next_seq_num = metadata.next_sequence_number().max(1);
-    let first_row_id = metadata.next_row_id();
+    let next_seq_num = counter_meta
+        .next_sequence_number()
+        .max(metadata.next_sequence_number())
+        .max(1);
+    let first_row_id = counter_meta.next_row_id().max(metadata.next_row_id());
     let mut list_writer = build_manifest_list_writer(
         table,
         manifest_list_path.clone(),
@@ -918,6 +939,7 @@ pub(crate) async fn commit_row_delta(
         summary,
         manifests,
         requirements,
+        Vec::new(),
     )
     .await
 }
@@ -1075,6 +1097,7 @@ pub(crate) async fn commit_compaction_replace(
         summary,
         manifests,
         requirements,
+        Vec::new(),
     )
     .await
 }

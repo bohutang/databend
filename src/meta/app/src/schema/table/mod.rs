@@ -1297,6 +1297,17 @@ pub fn is_external_table_id(id: u64) -> bool {
 /// Derives a deterministic 64-bit `table_id` (`>= 1 << 63`) from `(tenant, table_uuid)` so external
 /// engines reuse the same `TableCopiedFileNameIdent` MetaService mechanism as `FuseTable`.
 pub fn external_table_id(tenant: &str, table_uuid: &[u8]) -> u64 {
+    external_table_id_with_epoch(tenant, table_uuid, None)
+}
+
+/// Derives a deterministic 64-bit `table_id` (`>= 1 << 63`) scoped by an optional replacement epoch
+/// token so atomic `TRUNCATE` / `INSERT OVERWRITE` / `CREATE OR REPLACE` metadata commits advance to
+/// a fresh `TableCopiedFileNameIdent` key space without racing concurrent `COPY INTO` commits.
+pub fn external_table_id_with_epoch(
+    tenant: &str,
+    table_uuid: &[u8],
+    copy_epoch: Option<&str>,
+) -> u64 {
     let normalized_tenant = {
         let t = tenant.trim();
         if t.is_empty() { "default" } else { t }
@@ -1305,6 +1316,11 @@ pub fn external_table_id(tenant: &str, table_uuid: &[u8]) -> u64 {
     hasher.update((normalized_tenant.len() as u64).to_be_bytes());
     hasher.update(normalized_tenant.as_bytes());
     hasher.update(table_uuid);
+    if let Some(epoch) = copy_epoch.map(str::trim).filter(|s| !s.is_empty()) {
+        hasher.update([0xff]);
+        hasher.update((epoch.len() as u64).to_be_bytes());
+        hasher.update(epoch.as_bytes());
+    }
     let digest = hasher.finalize();
     let mut raw = [0u8; 8];
     raw.copy_from_slice(&digest[..8]);

@@ -52,12 +52,14 @@ use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::TruncateTableReq;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
 use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
-use databend_common_meta_app::schema::external_table_id;
+use databend_common_meta_app::schema::external_table_id_with_epoch;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::table::ChangeType;
+use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH;
+use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_SCHEMA_EVOLUTION;
 use iceberg::spec::FormatVersion;
 use iceberg::spec::Operation;
 use iceberg::spec::Transform;
@@ -84,6 +86,21 @@ use crate::write::route::IcebergPartitionExchange;
 use crate::write::snapshot_commit::commit_replace_all;
 
 pub const ICEBERG_ENGINE: &str = "ICEBERG";
+pub(crate) const PROP_COPY_EPOCH: &str = "databend.copy-epoch";
+
+pub(crate) fn iceberg_external_table_id(
+    tenant: &str,
+    metadata: &iceberg::spec::TableMetadata,
+) -> u64 {
+    external_table_id_with_epoch(
+        tenant,
+        metadata.uuid().as_bytes(),
+        metadata
+            .properties()
+            .get(PROP_COPY_EPOCH)
+            .map(String::as_str),
+    )
+}
 
 #[derive(Clone)]
 pub struct IcebergTable {
@@ -203,14 +220,28 @@ impl IcebergTable {
         let table_schema = get_table_schema(&table)?;
         let engine_options = build_engine_options(&table, None)?;
         let mut options = BTreeMap::new();
-        for key in ["enable_schema_evolution", "enable_copy_dedup_full_path"] {
-            if let Some(val) = table.metadata().properties().get(key) {
-                options.insert(key.to_string(), val.clone());
-            }
+        if let Some(val) = table
+            .metadata()
+            .properties()
+            .get(OPT_KEY_ENABLE_SCHEMA_EVOLUTION)
+        {
+            options.insert(OPT_KEY_ENABLE_SCHEMA_EVOLUTION.to_string(), val.clone());
+        }
+        if let Some(val) = table
+            .metadata()
+            .properties()
+            .get(OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH)
+            .or_else(|| {
+                table
+                    .metadata()
+                    .properties()
+                    .get("enable_copy_dedup_full_path")
+            })
+        {
+            options.insert(OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH.to_string(), val.clone());
         }
 
-        let table_id =
-            external_table_id(&catalog_info.name_ident.tenant, table.metadata().uuid().as_bytes());
+        let table_id = iceberg_external_table_id(&catalog_info.name_ident.tenant, table.metadata());
         let info = TableInfo {
             ident: TableIdent::new(table_id, 0),
             desc: format!("{database_name}.{table_name}"),
@@ -474,13 +505,14 @@ impl Table for IcebergTable {
         let table = self.table.clone();
         let catalog = self.catalog.clone();
         let catalog_info = self.info.catalog_info.clone();
-        let table_id = self.get_id();
         let db_name = table.identifier().namespace().to_url_string();
         let table_name = table.identifier().name().to_string();
 
         GlobalQueryRuntime::run("IcebergTable::truncate", async move {
             let latest_table = Self::load_iceberg_table(catalog, &db_name, &table_name).await?;
             verify_compatible_write_metadata(&table, &latest_table)?;
+            let previous_table_id =
+                iceberg_external_table_id(&catalog_info.name_ident.tenant, latest_table.metadata());
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
             commit_replace_all(
                 latest_table,
@@ -490,16 +522,14 @@ impl Table for IcebergTable {
                 std::collections::HashMap::new(),
             )
             .await?;
-            if table_id != 0
-                && let Some(user_mgr) = GlobalInstance::try_get::<Arc<UserApiProvider>>()
-            {
-                user_mgr
+            if let Some(user_mgr) = GlobalInstance::try_get::<Arc<UserApiProvider>>() {
+                let _ = user_mgr
                     .get_meta_store_client()
                     .truncate_table(TruncateTableReq {
-                        table_id,
+                        table_id: previous_table_id,
                         batch_size: None,
                     })
-                    .await?;
+                    .await;
             }
             evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok(())
